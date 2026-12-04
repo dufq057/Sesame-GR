@@ -2,7 +2,9 @@ package io.github.Dragon813.sesame.hook;
 
 import android.content.Context;
 import android.os.Handler;
+import android.os.Looper;
 
+import io.github.Dragon813.sesame.data.ViewAppInfo;
 import io.github.Dragon813.sesame.model.normal.base.BaseModel;
 import io.github.Dragon813.sesame.util.Log;
 
@@ -14,9 +16,22 @@ public class Toast {
     }
 
     public static void show(CharSequence cs, boolean force) {
-        Context context = ApplicationHook.getContext();
-        if (context != null && (force || BaseModel.getShowToast().getValue())) {
-            show(context, ApplicationHook.getMainHandler(), cs);
+        Context context;
+        try {
+            context = ApplicationHook.getContext();
+        } catch (Throwable t) {
+            // 模块配置 UI 进程没有 Xposed 环境, ApplicationHook 类无法链接, 回退到应用上下文
+            context = null;
+        }
+        if (context != null) {
+            if (force || BaseModel.getShowToast().getValue()) {
+                show(context, ApplicationHook.getMainHandler(), cs);
+            }
+            return;
+        }
+        Context app = ViewAppInfo.getContext();
+        if (app != null) {
+            show(app, new Handler(Looper.getMainLooper()), cs);
         }
     }
 

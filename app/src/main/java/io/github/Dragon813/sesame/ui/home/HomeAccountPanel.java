@@ -181,6 +181,16 @@ public final class HomeAccountPanel extends FrameLayout {
 
     /* JADX INFO: Access modifiers changed from: private */
     public void loadAccounts() {
+        try {
+            loadAccountsInner();
+        } catch (Throwable t) {
+            // 面板加载兜底: 配置目录不可读/类环境异常时不得拖垮配置页进程
+            io.github.Dragon813.sesame.util.Log.error("HomeAccountPanel", "loadAccounts err:");
+            io.github.Dragon813.sesame.util.Log.printStackTrace("HomeAccountPanel", t);
+        }
+    }
+
+    private void loadAccountsInner() {
         String str;
         this.accounts.clear();
         File[] fileArrListFiles = FileUtil.CONFIG_DIRECTORY_FILE.listFiles(new FileFilter() { // from class: io.github.Dragon813.sesame.ui.home.HomeAccountPanel$$ExternalSyntheticLambda5
