@@ -26,26 +26,6 @@ public class BaseActivity extends AppCompatActivity {
     @Override
     public void setContentView(int layoutResID) {
         super.setContentView(layoutResID);
-        addWatermark();
-    }
-    
-    /**
-     * 添加全局水印
-     */
-    private void addWatermark() {
-        try {
-            ViewGroup rootView = findViewById(android.R.id.content);
-            if (rootView != null && watermarkView == null) {
-                watermarkView = new WatermarkView(this);
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                );
-                rootView.addView(watermarkView, params);
-            }
-        } catch (Exception e) {
-            // 静默处理，不影响主要功能
-        }
     }
     
     @Override

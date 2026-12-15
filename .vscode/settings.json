@@ -1,3 +1,26 @@
 {
-    "java.configuration.updateBuildConfiguration": "automatic"
+    "java.configuration.updateBuildConfiguration": "automatic",
+    "java.jdt.ls.java.home": "F:\\environments\\jdk\\jdk-21.0.12.1+1",
+    "java.import.gradle.java.home": "F:\\environments\\jdk\\jdk-21.0.12.1+1",
+    "java.import.gradle.enabled": true,
+    "java.import.gradle.wrapper.enabled": true,
+    "java.import.gradle.version": "8.9",
+    "gradle.java.home": "F:\\environments\\jdk\\jdk-21.0.12.1+1",
+    "gradle.nestedProjects": true,
+    "java.configuration.runtimes": [
+        {
+            "name": "JavaSE-21",
+            "path": "F:\\environments\\jdk\\jdk-21.0.12.1+1",
+            "default": true
+        }
+    ],
+    "files.exclude": {
+        "**/.gradle": true,
+        "**/build": true
+    },
+    "search.exclude": {
+        "**/.gradle": true,
+        "**/build": true,
+        "**/build-tools": true
+    }
 }
