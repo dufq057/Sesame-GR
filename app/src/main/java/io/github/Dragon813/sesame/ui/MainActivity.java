@@ -189,17 +189,6 @@ public class MainActivity extends BaseActivity {
         } else {
             registerReceiver(broadcastReceiver, intentFilter);
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        builder.setTitle(R.string.tips);
-        // 启动提示（含更新日志）内容较大，放在 res/raw/start_message.txt，避免 strings.xml 超大字符串触发 STRING_TOO_LARGE
-        builder.setMessage(readRawText(R.raw.start_message));
-        builder.setPositiveButton(R.string.btn_understood, (dialog, which) -> dialog.dismiss());
-        AlertDialog alertDialog = builder.create();
-        alertDialog.show();
-        Button positiveButton = alertDialog.getButton(DialogInterface.BUTTON_POSITIVE);
-        if (positiveButton != null) {
-            positiveButton.setTextColor(ContextCompat.getColor(this, R.color.button));
-        }
         prewarmWebView();
         checkUpdate();
         refreshGithubBuildBadge();
@@ -222,6 +211,20 @@ public class MainActivity extends BaseActivity {
         catch (Throwable t) {
             Log.printStackTrace(t);
             return getString(R.string.start_message);
+        }
+    }
+
+    /** 提示与更新日志(原启动弹窗): 收到三点菜单"提示"里查看 */
+    private void showTipsDialog() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle(R.string.tips);
+        builder.setMessage(readRawText(R.raw.start_message));
+        builder.setPositiveButton(R.string.btn_understood, (dialog, which) -> dialog.dismiss());
+        AlertDialog alertDialog = builder.create();
+        alertDialog.show();
+        Button positiveButton = alertDialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        if (positiveButton != null) {
+            positiveButton.setTextColor(ContextCompat.getColor(this, R.color.button));
         }
     }
 
@@ -371,9 +374,11 @@ public class MainActivity extends BaseActivity {
         menu.add(0, 5, 11, R.string.export_error_log_file);
         menu.add(0, 6, 12, R.string.view_runtime_log_file);
         menu.add(0, 7, 13, R.string.export_runtime_log_file);
-        menu.add(0, 10, 14, R.string.hide_the_application_icon).setCheckable(true).setChecked(state > PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
-        menu.add(0, 11, 15, R.string.language_simplified_chinese).setCheckable(true).setChecked(AppConfig.INSTANCE.getLanguageSimplifiedChinese());
-        menu.add(0, 12, 16, R.string.settings);
+        // 提示/更新日志入口: 放在查看日志附近(原启动弹窗不再自动弹出)
+        menu.add(0, 17, 14, R.string.tips);
+        menu.add(0, 10, 15, R.string.hide_the_application_icon).setCheckable(true).setChecked(state > PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
+        menu.add(0, 11, 16, R.string.language_simplified_chinese).setCheckable(true).setChecked(AppConfig.INSTANCE.getLanguageSimplifiedChinese());
+        menu.add(0, 12, 17, R.string.settings);
         return super.onCreateOptionsMenu(menu);
     }
 
@@ -434,6 +439,10 @@ public class MainActivity extends BaseActivity {
                 if (allLogFile != null) {
                     ToastUtil.show(this, "文件已导出到: " + allLogFile.getPath());
                 }
+                break;
+
+            case 17:
+                showTipsDialog();
                 break;
 
             case 8:
