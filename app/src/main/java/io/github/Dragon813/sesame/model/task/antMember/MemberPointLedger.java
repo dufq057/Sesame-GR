@@ -218,6 +218,7 @@ public final class MemberPointLedger {
                             hashSet = hashSet;
                             str4 = string2;
                             j = j2;
+                            continue;
                         }
                     }
                     throw new SyncFailure("流水日期或顺序与预期不符");
