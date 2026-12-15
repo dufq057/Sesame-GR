@@ -70,6 +70,7 @@ import io.github.Dragon813.sesame.data.TokenConfig;
 import io.github.Dragon813.sesame.data.ViewAppInfo;
 import io.github.Dragon813.sesame.data.task.BaseTask;
 import io.github.Dragon813.sesame.data.task.ModelTask;
+import io.github.Dragon813.sesame.dingtalk.DdHostEntry;
 import io.github.Dragon813.sesame.entity.AlipayVersion;
 import io.github.Dragon813.sesame.entity.FriendWatch;
 import io.github.Dragon813.sesame.entity.RpcEntity;
@@ -77,6 +78,8 @@ import io.github.Dragon813.sesame.model.base.TaskCommon;
 import io.github.Dragon813.sesame.model.extensions.TestRpc;
 import io.github.Dragon813.sesame.model.normal.base.BaseModel;
 import io.github.Dragon813.sesame.model.task.antMember.AntMemberRpcCall;
+import io.github.Dragon813.sesame.model.task.antForest.AntForestV2;
+import io.github.Dragon813.sesame.model.task.friend.FriendCleanup;
 import io.github.Dragon813.sesame.rpc.bridge.NewRpcBridge;
 import io.github.Dragon813.sesame.rpc.bridge.OldRpcBridge;
 import io.github.Dragon813.sesame.rpc.bridge.RpcBridge;
@@ -85,6 +88,7 @@ import io.github.Dragon813.sesame.rpc.intervallimit.RpcIntervalLimit;
 import io.github.Dragon813.sesame.util.ClassUtil;
 import io.github.Dragon813.sesame.util.FileUtil;
 import io.github.Dragon813.sesame.util.FeatureFlagStore;
+import io.github.Dragon813.sesame.util.KeepAliveHelper;
 import io.github.Dragon813.sesame.model.task.antGame.MiniGameVendorReporter;
 import io.github.Dragon813.sesame.util.Log;
 
@@ -269,6 +273,16 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                     + " proc=" + lpparam.processName + " ver=" + modelVersion);
         } catch (Throwable ignored) {
         }
+        // 钉钉: 仅主进程部署“贴贴浇水”, 任何失败都不影响支付宝侧
+        if (DdHostEntry.PACKAGE_NAME.equals(lpparam.packageName)
+                && DdHostEntry.PACKAGE_NAME.equals(lpparam.processName)) {
+            try {
+                DdHostEntry.install(lpparam);
+            } catch (Throwable t) {
+                Log.printStackTrace(TAG, t);
+            }
+            return;
+        }
         // Hook验证码关闭功能
         if (Objects.equals(BuildConfig.APPLICATION_ID, lpparam.packageName)) {
             try {
@@ -377,9 +391,11 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         context = appService.getApplicationContext(); // 获取应用全局上下文，更新全局变量
                         service = appService; // 存储 Service 实例，供后续复用
 
-                        // 3. 调用 registerBroadcastReceiver，传入参数 Context（appService）
-                        // 这里的 appService 就是对应 Kotlin registerBroadcastReceiver(appContext!!) 的参数
-                        registerBroadcastReceiver(appService);
+                        // 3. 调用 registerBroadcastReceiver，传入 Application Context
+                        // 与 Application.attach 阶段保持同一个 Context，避免注销时 "Receiver not registered"
+                        // 统一使用 Application Context 注册/注销，避免 Service 重建时用不同 Context 注销
+                        // 导致 "Receiver not registered" 异常
+                        registerBroadcastReceiver(context);
 
                         Log.i(TAG, "Service onCreate");
                         context = appService.getApplicationContext();
@@ -815,6 +831,47 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
         }
     }
 
+    /** 保活 Rimet（钉钉）：按 config_common.json 的开关与间隔，定时检查并尝试拉起。 */
+    private static void startKeepAliveRimet() {
+        try {
+            if (context == null || processName == null
+                    || !processName.equals(context.getPackageName())) {
+                return;
+            }
+            java.io.File ownHeartbeat =
+                    new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, "keepalive_heartbeat");
+            java.io.File otherHeartbeat = KeepAliveHelper.getDingTalkHeartbeatFile();
+            // 钉钉主进程里稳定存在的导出接收器（7.6.55 / 8.2.0 / 9.0.5 均核对过）
+            java.util.List<KeepAliveHelper.WakeTarget> targets = new java.util.ArrayList<>();
+            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
+                    "com.alibaba.android.smallwidgetsdk.checkin.CheckInWidgetProvider",
+                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
+            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
+                    "com.alibaba.android.smallwidgetsdk.general.GeneralDynamicWidgetProvider",
+                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
+            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
+                    "com.alibaba.android.calendar.appwidget.provider.TodayCalendarWidgetProvider",
+                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
+            KeepAliveHelper.start(context, "com.alibaba.android.rimet",
+                    ownHeartbeat, otherHeartbeat, targets,
+                    new KeepAliveHelper.Source() {
+                        @Override
+                        public boolean enabled() {
+                            return AccountSwitchConfig.isKeepAliveRimetEnabled();
+                        }
+
+                        @Override
+                        public int intervalMinutes() {
+                            return AccountSwitchConfig.getKeepAliveIntervalMinutes();
+                        }
+                    },
+                    message -> Log.record("KeepAlive Rimet " + message));
+        } catch (Throwable t) {
+            Log.record("KeepAlive Rimet 启动失败: " + t);
+            Log.printStackTrace("KeepAlive Rimet#启动失败", t);
+        }
+    }
+
     @SuppressLint("WakelockTimeout")
     private synchronized Boolean initHandler(Boolean force) {
         return initHandler(force, true);
@@ -853,6 +910,11 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
 
                 UserIdMap.initUser(userId);
                 Model.initAllModel();
+                // 释放 APK 内置使用说明到支付宝侧 sesame 根目录(与 log 平级), 已存在同编译日期文件时跳过
+                try {
+                    FileUtil.releaseUserGuide(FileUtil.openUserGuideAsset());
+                } catch (Throwable ignored) {
+                }
                 Log.record("模块版本：" + modelVersion);
                 Log.record("开始加载");
                 ConfigV2.load(userId);
@@ -862,6 +924,7 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                 // 放到后台线程延迟执行：反射调用支付宝服务不能在主线程做，否则会卡住宿主
                 AccountSwitchController.configure(accountSwitchHost);
                 AccountSwitchController.requestAccountSync();
+                startKeepAliveRimet();
 
                 boolean enableModule = Model.getModel(BaseModel.class).getEnableField().getValue();
                 if (!enableModule) {
@@ -1125,6 +1188,9 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
     }
 
     public static String requestString(String method, String data) {
+        if (rpcBridge == null) {
+            return null;
+        }
         return rpcBridge.requestString(method, data);
     }
 
@@ -1500,6 +1566,82 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                             Log.printStackTrace(TAG, th);
                         }
                         break;
+                    case "com.eg.android.AlipayGphone.sesame.deleteFriend": {
+                        // 好友统计列表长按删除: 真正调用支付宝通讯录删除接口, 完成后回包给设置页
+                        BroadcastReceiver.PendingResult r4 = goAsync();
+                        String deleteUserId = intent.getStringExtra("userId");
+                        String deleteAccount = intent.getStringExtra("account");
+                        String deleteName = intent.getStringExtra("name");
+                        new Thread(() -> {
+                            boolean success = false;
+                            String message = "";
+                            try {
+                                if (StringUtil.isEmpty(deleteUserId)) {
+                                    message = "缺少好友ID";
+                                } else if (FriendCleanup.deleteFriendNow(deleteUserId, deleteAccount, deleteName)) {
+                                    success = true;
+                                } else {
+                                    message = "删除失败，请确认好友关系正常";
+                                }
+                            } catch (Throwable th) {
+                                Log.error(TAG, "sesame deleteFriend err:");
+                                Log.printStackTrace(TAG, th);
+                                message = "删除失败：" + th.getMessage();
+                            }
+                            try {
+                                Intent reply = new Intent("io.github.Dragon813.sesame.deleteFriend");
+                                reply.setPackage(BuildConfig.APPLICATION_ID);
+                                reply.putExtra("success", success);
+                                reply.putExtra("userId", deleteUserId);
+                                reply.putExtra("message", message);
+                                context.sendBroadcast(reply);
+                            } catch (Throwable th) {
+                                Log.error(TAG, "sesame deleteFriend reply err:");
+                                Log.printStackTrace(TAG, th);
+                            }
+                            r4.finish();
+                        }, "Sesame-DeleteFriend").start();
+                        break;
+                    }
+                    case "com.eg.android.AlipayGphone.sesame.energyDynamic": {
+                        // 设置页手动同步: 拉取森林能量动态写入支付宝日志, 完成后回包
+                        BroadcastReceiver.PendingResult r3 = goAsync();
+                        new Thread(() -> {
+                            boolean success = false;
+                            int lines = 0;
+                            String message = "";
+                            String uid = "";
+                            try {
+                                uid = UserIdMap.getCurrentUid();
+                                if (StringUtil.isEmpty(uid)) {
+                                    message = "支付宝未登录";
+                                } else {
+                                    lines = AntForestV2.syncEnergyDynamicLog(uid);
+                                    success = true;
+                                }
+                            } catch (Throwable th) {
+                                Log.error(TAG, "sesame energyDynamic err:");
+                                Log.printStackTrace(TAG, th);
+                                message = "获取能量动态失败";
+                            }
+                            try {
+                                // 定向回包给模块设置页, 避免隐式广播被拦截或延迟
+                                Intent reply = new Intent("io.github.Dragon813.sesame.energyDynamic");
+                                reply.setPackage(BuildConfig.APPLICATION_ID);
+                                reply.putExtra("success", success);
+                                reply.putExtra("lines", lines);
+                                reply.putExtra("message", message);
+                                // 回传实际查询的支付宝账号, 与是否绑定钉钉账号无关
+                                reply.putExtra("uid", uid);
+                                context.sendBroadcast(reply);
+                            } catch (Throwable th) {
+                                Log.error(TAG, "sesame energyDynamic reply err:");
+                                Log.printStackTrace(TAG, th);
+                            }
+                            r3.finish();
+                        }, "Sesame-EnergyDynamic").start();
+                        break;
+                    }
                 }
             }
         }
@@ -1514,8 +1656,9 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                     broadcastReceiverRegistered = false;
                     Log.i(TAG, "hook unregisterBroadcastReceiver successfully");
                 } catch (Throwable t) {
-                    Log.error(TAG, "hook unregisterBroadcastReceiver err:");
-                    Log.printStackTrace(TAG, t);
+                    // 旧注册可能已随 Context 销毁，按未注册处理，继续注册新接收器
+                    broadcastReceiverRegistered = false;
+                    Log.i(TAG, "hook unregisterBroadcastReceiver skip: " + t);
                 }
             }
 
@@ -1525,6 +1668,8 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
             intentFilter.addAction("com.eg.android.AlipayGphone.sesame.reLogin");
             intentFilter.addAction("com.eg.android.AlipayGphone.sesame.status");
             intentFilter.addAction("com.eg.android.AlipayGphone.sesame.rpctest");
+            intentFilter.addAction("com.eg.android.AlipayGphone.sesame.energyDynamic");
+            intentFilter.addAction("com.eg.android.AlipayGphone.sesame.deleteFriend");
 
             broadcastReceiver = new AlipayBroadcastReceiver();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

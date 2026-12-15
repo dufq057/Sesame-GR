@@ -121,6 +121,10 @@ public class SettingsActivity extends BaseActivity {
                     for (ModelField<?> modelField : modelFields.values()) {
                         View view = modelField.getView(context);
                         if (view != null) {
+                            if (modelField.getParentCode() != null) {
+                                // 子项统一缩进，便于识别所属分组
+                                view.setPaddingRelative(80, view.getPaddingTop(), view.getPaddingEnd(), view.getPaddingBottom());
+                            }
                             fieldViewMap.put(modelField.getCode(), view);
                             linearLayout.addView(view);
                         }
@@ -130,11 +134,23 @@ public class SettingsActivity extends BaseActivity {
                             String parentCode = modelField.getParentCode();
                             if (parentCode != null) {
                                 View childView = fieldViewMap.get(modelField.getCode());
-                                ModelField<?> parentField = modelFields.get(parentCode);
-                                if (childView != null && parentField != null) {
-                                    boolean visible = Boolean.TRUE.equals(parentField.getValue());
-                                    childView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                                if (childView == null) {
+                                    continue;
                                 }
+                                // 逐级向上检查，支持多层展开/收起
+                                boolean visible = true;
+                                ModelField<?> cursor = modelField;
+                                int depth = 0;
+                                while (cursor.getParentCode() != null && depth < 10) {
+                                    ModelField<?> parentField = modelFields.get(cursor.getParentCode());
+                                    if (parentField == null || !Boolean.TRUE.equals(parentField.getValue())) {
+                                        visible = false;
+                                        break;
+                                    }
+                                    cursor = parentField;
+                                    depth++;
+                                }
+                                childView.setVisibility(visible ? View.VISIBLE : View.GONE);
                             }
                         }
                     };
@@ -150,13 +166,21 @@ public class SettingsActivity extends BaseActivity {
             
         }
         tabHost.setCurrentTab(0);
+        // 切换大类（森林/庄园等）时静默保存，减少配置丢失窗口
+        tabHost.setOnTabChangedListener(new TabHost.OnTabChangeListener() {
+            @Override
+            public void onTabChanged(String tabId) {
+                saveQuietly();
+            }
+        });
 
     }
     
     @Override
     public void onBackPressed() {
-        super.onBackPressed();
+        // 先保存再关闭, 有改动会提示“保存成功！”
         save();
+        super.onBackPressed();
     }
 
     
@@ -277,15 +301,7 @@ public class SettingsActivity extends BaseActivity {
             Uri uri = data.getData();
             if (uri != null) {
                 try {
-                    File configV2File;
-                    if (StringUtil.isEmpty(userId)) {
-                        configV2File = FileUtil.getDefaultConfigV2File();
-                    }
-                    else {
-                        configV2File = FileUtil.getConfigV2File(userId);
-                    }
-                    FileOutputStream outputStream = new FileOutputStream(configV2File);
-                    if (FileUtil.streamTo(getContentResolver().openInputStream(data.getData()), outputStream)) {
+                    if (ConfigV2.importConfig(userId, getContentResolver().openInputStream(uri))) {
                         ToastUtil.show(this, "导入成功！");
                         if (!StringUtil.isEmpty(userId)) {
                             try {
@@ -329,6 +345,21 @@ public class SettingsActivity extends BaseActivity {
         }
         if (!StringUtil.isEmpty(userId)) {
             UserIdMap.save(userId);
+        }
+    }
+
+    /**
+     * 静默保存：切换大类时自动落盘，不弹 Toast、不发广播、不保存 UserIdMap。
+     * ConfigV2.save 内部有字段级改动检查，无变化直接返回不写盘。
+     */
+    private void saveQuietly() {
+        try {
+            if (ConfigV2.isModify(userId)) {
+                ConfigV2.save(userId, false);
+            }
+        }
+        catch (Throwable t) {
+            Log.printStackTrace(t);
         }
     }
     

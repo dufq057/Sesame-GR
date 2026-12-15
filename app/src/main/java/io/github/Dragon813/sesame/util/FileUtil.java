@@ -3,20 +3,26 @@ package io.github.Dragon813.sesame.util;
 import static io.github.Dragon813.sesame.util.idMap.UserIdMap.getShowName;
 import android.os.Build;
 import android.os.Environment;
+import io.github.Dragon813.sesame.BuildConfig;
+import io.github.Dragon813.sesame.dingtalk.DdHostEntry;
 import io.github.Dragon813.sesame.hook.Toast;
 import io.github.Dragon813.sesame.model.normal.base.BaseModel;
 import java.io.*;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class FileUtil {
     private static final String TAG = FileUtil.class.getSimpleName();
     //路径
     public static final String CONFIG_DIRECTORY_NAME = "sesame";
+    // 存放从 GitHub Releases 下载的 sha256 校验文件
+    public static final String VERIFIED_DIRECTORY_NAME = "Verified";
     public static final File MAIN_DIRECTORY_FILE = getMainDirectoryFile();
     public static final File CONFIG_DIRECTORY_FILE = getConfigDirectoryFile();
     public static final File LOG_DIRECTORY_FILE = getLogDirectoryFile();
@@ -28,6 +34,8 @@ public class FileUtil {
     private static final String BACKUP_DIR_NAME = "bak"; // 备份子目录名
     public static final String BACKUP_FILE_PREFIX = "config_v2_";
     public static final String BACKUP_FILE_EXT = ".json";
+    // write2File 临时文件名的进程内自增计数器，配合 PID 确保同一进程内绝对唯一
+    private static final AtomicLong TMP_FILE_COUNTER = new AtomicLong(0);
     
     /**
      * 从 BaseModel 动态读取备份保留份数（核心修改）
@@ -237,8 +245,29 @@ public class FileUtil {
         return mainDir;
     }
     
+    /**
+     * 校验文件目录（sesame/Verified），用于存放从 GitHub 下载的 sha256 文本文件
+     */
+    public static File getVerifiedDirectoryFile() {
+        File verifiedDir = new File(MAIN_DIRECTORY_FILE, VERIFIED_DIRECTORY_NAME);
+        if (verifiedDir.exists()) {
+            if (verifiedDir.isFile()) {
+                verifiedDir.delete();
+                verifiedDir.mkdirs();
+            }
+        }
+        else {
+            verifiedDir.mkdirs();
+        }
+        return verifiedDir;
+    }
+
+    /**
+     * 日志目录按当前进程所属应用隔离: 支付宝进程写支付宝目录, 钉钉进程写钉钉目录,
+     * 避免钉钉侧通过共享 Log 把日志写进支付宝日志文件。
+     */
     private static File getLogDirectoryFile() {
-        File logDir = new File(MAIN_DIRECTORY_FILE, "log");
+        File logDir = new File(getLogMainDirectoryFile(), "log");
         if (logDir.exists()) {
             if (logDir.isFile()) {
                 logDir.delete();
@@ -249,6 +278,81 @@ public class FileUtil {
             logDir.mkdirs();
         }
         return logDir;
+    }
+
+    /**
+     * 支付宝侧日志目录, 与当前进程无关。
+     * 钉钉进程读取支付宝能量日志时使用。
+     */
+    public static File getAlipayLogDirectory() {
+        File logDir = new File(MAIN_DIRECTORY_FILE, "log");
+        if (!logDir.exists()) {
+            logDir.mkdirs();
+        }
+        return logDir;
+    }
+
+    private static File getLogMainDirectoryFile() {
+        String packageName = getCurrentProcessPackageName();
+        // 只有钉钉进程使用自己的目录; 支付宝各子进程以及模块自身 UI 进程都读取支付宝日志目录,
+        // 否则主界面“森林记录/庄园记录”等会指向一个空的模块目录。
+        if (DdHostEntry.PACKAGE_NAME.equals(packageName)) {
+            File mainDir = new File(new File(Environment.getExternalStorageDirectory(),
+                    "Android" + File.separator + "media" + File.separator + packageName), CONFIG_DIRECTORY_NAME);
+            if (!mainDir.exists()) {
+                mainDir.mkdirs();
+            }
+            return mainDir;
+        }
+        return MAIN_DIRECTORY_FILE;
+    }
+
+    /**
+     * 当前进程所属应用包名(去掉 :xxx 子进程后缀), 取不到时回退支付宝包名。
+     */
+    private static String getCurrentProcessPackageName() {
+        String processName = null;
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method method = activityThread.getDeclaredMethod("currentProcessName");
+            method.setAccessible(true);
+            Object value = method.invoke(null);
+            if (value instanceof String) {
+                processName = (String) value;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (processName == null || processName.isEmpty()) {
+            try {
+                Class<?> activityThread = Class.forName("android.app.ActivityThread");
+                java.lang.reflect.Method method = activityThread.getDeclaredMethod("currentApplication");
+                method.setAccessible(true);
+                Object application = method.invoke(null);
+                if (application != null) {
+                    processName = (String) android.app.Application.class.getMethod("getProcessName").invoke(application);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (processName == null || processName.isEmpty()) {
+            try (FileInputStream inputStream = new FileInputStream("/proc/self/cmdline")) {
+                byte[] buffer = new byte[256];
+                int length = inputStream.read(buffer);
+                if (length > 0) {
+                    int end = 0;
+                    while (end < length && buffer[end] != 0) {
+                        end++;
+                    }
+                    processName = new String(buffer, 0, end, "UTF-8");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (processName == null || processName.isEmpty()) {
+            return ClassUtil.PACKAGE_NAME;
+        }
+        int colon = processName.indexOf(':');
+        return colon > 0 ? processName.substring(0, colon) : processName;
     }
     
     private static File getConfigDirectoryFile() {
@@ -678,6 +782,39 @@ public class FileUtil {
         }
         return file;
     }
+
+    /**
+     * 好友模块按账号存放的数据文件；当前账号未识别时落到配置根目录。
+     */
+    private static File getFriendDataFile(String fileName) {
+        String userId = io.github.Dragon813.sesame.util.idMap.UserIdMap.getCurrentUid();
+        File dir = userId == null || userId.isEmpty() ? CONFIG_DIRECTORY_FILE : new File(CONFIG_DIRECTORY_FILE, userId);
+        File file = new File(dir, fileName);
+        if (file.exists() && file.isDirectory()) {
+            file.delete();
+        }
+        return file;
+    }
+
+    /** 加好友候选池/去重记录 */
+    public static File getFriendAddCandidatesFile() {
+        return getFriendDataFile("friendAddCandidates.json");
+    }
+
+    /** 加好友当日状态 */
+    public static File getFriendAddStateFile() {
+        return getFriendDataFile("friendAddState.json");
+    }
+
+    /** 删好友扫描状态与待删名单 */
+    public static File getFriendCleanupFile() {
+        return getFriendDataFile("friendCleanup.json");
+    }
+
+    /** 群好友来源使用的群列表缓存 */
+    public static File getFriendGroupListFile() {
+        return getFriendDataFile("friendGroupList.json");
+    }
     
     public static File getWuaFile() {
         if (wuaFile == null) {
@@ -772,6 +909,103 @@ public class FileUtil {
         return debugLogFile;
     }
     
+    /** 使用说明文件前缀: 与 log 目录平级, 释放后文件名形如 使用说明202612131530.md */
+    public static final String USER_GUIDE_FILE_PREFIX = "使用说明";
+
+    /** APK 内置的使用说明原始文件(assets 目录), 释放时按编译日期重命名 */
+    public static final String USER_GUIDE_ASSET_NAME = "使用说明.md";
+
+    /**
+     * 查找支付宝侧与 log 目录平级的“使用说明”文件(使用说明*.md 或 使用说明*.txt)。
+     * 存在多份时取修改时间最新的一份; 找不到返回 null。
+     */
+    public static File findUserGuideFile() {
+        File[] files = MAIN_DIRECTORY_FILE.listFiles();
+        if (files == null) {
+            return null;
+        }
+        File latest = null;
+        for (File file : files) {
+            if (file == null || !file.isFile()) {
+                continue;
+            }
+            String name = file.getName();
+            if (!name.startsWith(USER_GUIDE_FILE_PREFIX)) {
+                continue;
+            }
+            String lower = name.toLowerCase(Locale.US);
+            if (!lower.endsWith(".md") && !lower.endsWith(".txt")) {
+                continue;
+            }
+            if (latest == null || file.lastModified() > latest.lastModified()) {
+                latest = file;
+            }
+        }
+        return latest;
+    }
+
+    /** 编译 APK 的时间(取自 BuildConfig.BUILD_TIME), 格式 yyyyMMddHHmm, 保证每次编译释放的文件名不同 */
+    public static String getUserGuideBuildDate() {
+        String buildTime = BuildConfig.BUILD_TIME;
+        if (StringUtil.isEmpty(buildTime)) {
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyyMMddHHmm", Locale.getDefault());
+            return sdf.format(new Date());
+        }
+        String digits = buildTime.replaceAll("[^0-9]", "");
+        return digits.length() > 12 ? digits.substring(0, 12) : digits;
+    }
+
+    /**
+     * 把 APK 内置的使用说明释放到支付宝侧 sesame 根目录(与 log 平级):
+     * 使用说明.md -> 使用说明yyyyMMddHHmm.md, 编译时间取自 APK 构建时间;
+     * 内容与已有文件不同时覆盖写入, 保证更新 APK 后能看到最新文档。传入的流由本方法负责关闭。
+     */
+    public static File releaseUserGuide(InputStream in) {
+        if (in == null) {
+            return null;
+        }
+        File target = new File(MAIN_DIRECTORY_FILE, USER_GUIDE_FILE_PREFIX + getUserGuideBuildDate() + ".md");
+        StringBuilder content = new StringBuilder();
+        BufferedReader reader = null;
+        try {
+            reader = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8));
+            char[] buffer = new char[4096];
+            int len;
+            while ((len = reader.read(buffer)) > 0) {
+                content.append(buffer, 0, len);
+            }
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+            close(reader);
+            return null;
+        }
+        close(reader);
+        String newContent = content.toString();
+        if (target.exists() && newContent.equals(readFromFile(target))) {
+            // 内容一致时不再重复写盘
+            return target;
+        }
+        if (write2File(newContent, target)) {
+            return target;
+        }
+        return null;
+    }
+
+    /**
+     * 读取 APK 内置使用说明。宿主进程(模块代码运行在支付宝进程)里没有模块资源上下文,
+     * 因此优先用模块类加载器直接从 APK 中读取 assets/使用说明.md。
+     */
+    public static InputStream openUserGuideAsset() {
+        try {
+            InputStream in = FileUtil.class.getClassLoader().getResourceAsStream("assets/" + USER_GUIDE_ASSET_NAME);
+            if (in != null) {
+                return in;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     public static File getForestLogFile() {
         File forestLogFile = new File(LOG_DIRECTORY_FILE, Log.getLogFileName("forest"));
         if (forestLogFile.exists() && forestLogFile.isDirectory()) {
@@ -945,12 +1179,15 @@ public class FileUtil {
             return "";
         }
         StringBuilder result = new StringBuilder();
-        FileReader fr = null;
+        FileInputStream fis = null;
+        InputStreamReader isr = null;
         try {
-            fr = new FileReader(f);
+            // 显式指定 UTF-8 编码，与 write2File 保持一致
+            fis = new FileInputStream(f);
+            isr = new InputStreamReader(fis, java.nio.charset.StandardCharsets.UTF_8);
             char[] chs = new char[1024];
             int len;
-            while ((len = fr.read(chs)) >= 0) {
+            while ((len = isr.read(chs)) >= 0) {
                 result.append(chs, 0, len);
             }
         }
@@ -958,7 +1195,8 @@ public class FileUtil {
             Log.printStackTrace(TAG, t);
         }
         finally {
-            close(fr);
+            close(isr);
+            close(fis);
         }
         return result.toString();
     }
@@ -977,38 +1215,119 @@ public class FileUtil {
         else {
             f.getParentFile().mkdirs();
         }
-        // 原子写入：先写同目录临时文件再rename替换，防止写入中途进程被杀/存储抖动把原文件截断成损坏JSON
-        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        // 原子写入：先写同目录临时文件再替换原文件，防止写入中途进程被杀/存储抖动把原文件截断成损坏JSON。
+        // 临时文件名 = 原名.tmp.<PID>_<时间戳>_<进程内自增计数>，确保：
+        //   - 不同进程：PID 不同
+        //   - 同进程不同时刻：时间戳 + 自增计数保证唯一
+        //   - 同进程同一毫秒并发：自增计数保证唯一
+        String uniqueId = android.os.Process.myPid() + "_" + System.currentTimeMillis() + "_" + TMP_FILE_COUNTER.getAndIncrement();
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp." + uniqueId);
         boolean success = false;
-        FileWriter fw = null;
+        FileOutputStream fos = null;
+        OutputStreamWriter osw = null;
         try {
-            fw = new FileWriter(tmp);
-            fw.write(s);
-            fw.flush();
+            // 显式指定 UTF-8 编码，避免系统默认编码非 UTF-8 时 JSON 解析失败
+            fos = new FileOutputStream(tmp);
+            osw = new OutputStreamWriter(fos, java.nio.charset.StandardCharsets.UTF_8);
+            osw.write(s);
+            osw.flush();
+            // fsync 确保数据真正落盘，防止系统缓存中进程被杀导致文件为空/半截
+            fos.getFD().sync();
             success = true;
         }
         catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
-        close(fw);
+        close(osw);
+        close(fos);
         if (success) {
-            success = tmp.renameTo(f);
+            success = replaceFileAtomic(tmp, f);
             if (!success) {
-                // 个别文件系统rename目标存在时不覆盖：删原文件后重试(此时临时文件内容完整，风险窗口远小于直接截断原文件)
-                if (f.exists() && f.delete()) {
-                    success = tmp.renameTo(f);
-                } else if (!f.exists()) {
-                    success = tmp.renameTo(f);
-                }
+                Log.error(TAG + "#原子写入替换失败: " + f.getPath());
             }
-            if (!success) {
-                Log.error(TAG + "#原子写入rename失败: " + f.getPath());
-                tmp.delete();
+            // 无论替换成功与否，清理临时文件（失败时保留原文件不动）
+            try {
+                if (tmp.exists()) {
+                    tmp.delete();
+                }
+            } catch (Throwable ignored) {
             }
         } else {
-            tmp.delete();
+            try {
+                if (tmp.exists()) {
+                    tmp.delete();
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return success;
+    }
+
+    /**
+     * 用临时文件原子替换目标文件：
+     * - API 26+ 优先使用 Files.move(REPLACE_EXISTING, ATOMIC_MOVE)，不删除目标文件、无空窗期；
+     * - 低版本先尝试 renameTo（多数本地文件系统可原子覆盖），失败则用 FileChannel 覆盖写入，
+     *   整个过程不预先删除目标文件，避免进程被杀导致目标文件永久丢失。
+     */
+    private static boolean replaceFileAtomic(File tmp, File target) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.move(tmp.toPath(), target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+                return true;
+            } catch (Throwable t) {
+                // ATOMIC_MOVE 不支持时退回普通 REPLACE_EXISTING
+                try {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    return true;
+                } catch (Throwable t2) {
+                    Log.printStackTrace(TAG, t2);
+                }
+            }
+        }
+        // 低版本 / Files.move 不可用：先尝试 renameTo（部分文件系统可覆盖）
+        if (tmp.renameTo(target)) {
+            return true;
+        }
+        // renameTo 失败：用 FileChannel 覆盖写入目标文件（不删除目标，避免空窗期）
+        // 加排他文件锁，防止多进程并发覆盖同一目标产生交错写入损坏 JSON
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        FileLock lock = null;
+        try {
+            in = new FileInputStream(tmp);
+            out = new FileOutputStream(target, false);
+            FileChannel inChannel = in.getChannel();
+            FileChannel outChannel = out.getChannel();
+            // 对目标文件加排他锁（非阻塞，拿不到锁说明有其他进程正在写，直接放弃本次覆盖）
+            lock = outChannel.tryLock();
+            if (lock == null) {
+                Log.error(TAG + "#FileChannel覆盖失败：目标文件被其他进程锁定: " + target.getPath());
+                return false;
+            }
+            long position = 0;
+            long count = inChannel.size();
+            while (count > 0) {
+                long transferred = inChannel.transferTo(position, count, outChannel);
+                if (transferred <= 0) {
+                    break;
+                }
+                position += transferred;
+                count -= transferred;
+            }
+            out.getFD().sync();
+            return position == inChannel.size();
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+            return false;
+        } finally {
+            if (lock != null) {
+                try { lock.release(); } catch (Throwable ignored) {}
+            }
+            close(in);
+            close(out);
+        }
     }
     
     public static boolean append2File(String s, File f) {
@@ -1194,5 +1513,28 @@ public class FileUtil {
             deleteFile(innerFile);
         }
         return file.delete();
+    }
+
+    /**
+     * 读取输入流的全部字节到内存（用于导入配置前的校验）
+     */
+    public static byte[] readAllBytes(InputStream in) {
+        if (in == null) {
+            return null;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int len;
+        try {
+            while ((len = in.read(buffer)) != -1) {
+                out.write(buffer, 0, len);
+            }
+            return out.toByteArray();
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+            return null;
+        } finally {
+            close(in);
+        }
     }
 }

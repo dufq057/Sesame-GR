@@ -18,7 +18,7 @@ import io.github.Dragon813.sesame.R;
 
 /* JADX INFO: loaded from: classes.dex */
 public final class HomeDashboardLayout extends FrameLayout {
-    private static final int DESIGN_BOTTOM = 1822;
+    private static final int DESIGN_BOTTOM = 1862;
     private static final int DESIGN_WIDTH = 863;
     private static final int SHORTCUT_TOP = 1521;
     private static final int STATUS_TOP = 51;
@@ -92,7 +92,7 @@ public final class HomeDashboardLayout extends FrameLayout {
     protected void onMeasure(int i, int i2) {
         int size = View.MeasureSpec.getSize(i);
         this.scale = size / 863.0f;
-        int iPx = px(1771.0f);
+        int iPx = px(DESIGN_BOTTOM - STATUS_TOP);
         int iMax = Math.max(iPx, View.MeasureSpec.getSize(i2));
         this.extraHeight = iMax - iPx;
         setMeasuredDimension(size, iMax);
@@ -114,6 +114,13 @@ public final class HomeDashboardLayout extends FrameLayout {
         for (int i4 = 0; i4 < 3; i4++) {
             measure(iArr2[i4], 255, 133);
         }
+        float footerFontScale = Math.min(1.15f, fontScale(getContext()));
+        TextView userGuide = (TextView) findViewById(R.id.tv_user_guide);
+        TextView githubBuild = (TextView) findViewById(R.id.tv_github_build);
+        userGuide.setTextSize(0, px(20.0f) * footerFontScale);
+        githubBuild.setTextSize(0, px(20.0f) * footerFontScale);
+        measure(R.id.tv_user_guide, 360, 34);
+        measure(R.id.tv_github_build, 430, 34);
     }
 
     private int px(float f) {
@@ -138,6 +145,8 @@ public final class HomeDashboardLayout extends FrameLayout {
         place(R.id.btn_friend_watch, 34, 1664, this.extraHeight);
         place(R.id.btn_info_log, 304, 1664, this.extraHeight);
         place(R.id.btn_settings, 574, 1664, this.extraHeight);
+        place(R.id.tv_user_guide, 34, 1812, this.extraHeight);
+        place(R.id.tv_github_build, 400, 1812, this.extraHeight);
     }
 
     private void place(int i, int i2, int i3, int i4) {

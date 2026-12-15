@@ -82,5 +82,25 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:onClick="onClick"/>
+        <!-- v2.1.2 新增入口: 使用说明 + Github 开源编译版校验 -->
+        <TextView
+            android:id="@+id/tv_user_guide"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="start|center_vertical"
+            android:clickable="true"
+            android:focusable="true"
+            android:onClick="onClick"
+            android:text="@string/user_guide"
+            android:textColor="@color/user_guide_text"
+            android:includeFontPadding="false"/>
+        <TextView
+            android:id="@+id/tv_github_build"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="end|center_vertical"
+            android:text="@string/github_build_unknown"
+            android:textColor="@color/github_build_unknown"
+            android:includeFontPadding="false"/>
     </io.github.Dragon813.sesame.ui.home.HomeDashboardLayout>
 </ScrollView>
