@@ -58,12 +58,20 @@ public class DdTaskRunner {
     /** 本次运行专列浇水新加入的群数量 */
     private int specialJoinedInRun;
 
+    /** 本次运行成功浇水次数, 用于判断群内是否发生了实际动作 */
+    private int waterSentInRun;
+
+    /** 上一条贴贴的发送时间, 用于控制贴贴最小发送间隔 */
+    private long lastEmotionSentAt;
+
     private final java.util.ArrayDeque<Long> emotionSendTimes = new java.util.ArrayDeque<>();
 
     private int emotionSentInRun;
 
     /** 本次运行是否已提示过“每日可贴消息数上限”，避免每个群重复输出 */
     private boolean emotionDailyLimitLogged;
+    /** 本轮已记录过"接收人好友人数上限"的成员, 避免同一个人多条消息重复写记录 */
+    private final Set<Long> receiverLimitNoted = new HashSet<>();
 
     /** 上一条文本/@消息的发送时间, 用于统一发送间隔控制 */
     private long lastMessageSendAt;
@@ -79,6 +87,23 @@ public class DdTaskRunner {
     /** 本次运行各群(合种)今日总浇水能量, 仅本次实际查询到日榜的群才有记录。 */
     private final Map<String, Long> todayWaterEnergyByGroup = new LinkedHashMap<>();
 
+    /** 当天已确认可浇水的群(cid -> 确认时间), 避免同一群反复查询 canUserWatering */
+    private static final Map<String, Long> canWaterOkAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 当天是否已确认过该群可浇水。 */
+    private boolean canWaterConfirmedToday(String cid) {
+        Long at = canWaterOkAt.get(cid);
+        if (at == null) {
+            return false;
+        }
+        if (!isToday(at)) {
+            canWaterOkAt.remove(cid);
+            return false;
+        }
+        return true;
+    }
+
     public DdTaskRunner(DdHostAdapter adapter, DdLwpClient lwpClient) {
         this.adapter = adapter;
         this.lwpClient = lwpClient;
@@ -89,18 +114,32 @@ public class DdTaskRunner {
     }
 
     /**
-     * 等待贴贴发送配额, 保证任意 60 秒内不超过 20 条。
+     * 等待贴贴发送配额: 先满足最小发送间隔, 再保证任意 60 秒内不超过配置上限。
+     * 参数参照润森: 20 条/分钟 + 100ms 最小间隔。
      */
-    private void awaitEmotionSlot() {
+    private void awaitEmotionSlot(DdConfig config) {
+        long minGap = config == null ? 100L : Math.max(0, config.emotionSendGapMs);
         long now = System.currentTimeMillis();
+        if (minGap > 0L && lastEmotionSentAt > 0L) {
+            long gapWait = lastEmotionSentAt + minGap - now;
+            if (gapWait > 0L) {
+                sleep(gapWait);
+            }
+        }
+        int limit = config == null ? EMOTION_PER_MINUTE_LIMIT : config.emotionPerMinuteLimit;
+        now = System.currentTimeMillis();
+        if (limit <= 0) {
+            lastEmotionSentAt = now;
+            return;
+        }
         while (!emotionSendTimes.isEmpty()
                 && now - emotionSendTimes.peekFirst() >= EMOTION_WINDOW_MILLIS) {
             emotionSendTimes.pollFirst();
         }
-        if (emotionSendTimes.size() >= EMOTION_PER_MINUTE_LIMIT) {
+        if (emotionSendTimes.size() >= limit) {
             long wait = EMOTION_WINDOW_MILLIS - (now - emotionSendTimes.peekFirst());
             if (wait > 0L) {
-                DdRuntime.log("贴贴限流", "达到 20 条/分钟, 等待 " + wait + "ms");
+                DdRuntime.log("贴贴限流", "达到 " + limit + " 条/分钟, 等待 " + wait + "ms");
                 sleep(wait);
             }
             now = System.currentTimeMillis();
@@ -109,7 +148,9 @@ public class DdTaskRunner {
                 emotionSendTimes.pollFirst();
             }
         }
-        emotionSendTimes.addLast(System.currentTimeMillis());
+        now = System.currentTimeMillis();
+        emotionSendTimes.addLast(now);
+        lastEmotionSentAt = now;
     }
 
     public void runAsync(DdConfig config) {
@@ -156,9 +197,12 @@ public class DdTaskRunner {
         emotionSendTimes.clear();
         todayWaterEnergyByGroup.clear();
         emotionSentInRun = 0;
+        waterSentInRun = 0;
         specialJoinedInRun = 0;
         emotionDailyLimitLogged = false;
+        receiverLimitNoted.clear();
         lastMessageSendAt = 0L;
+        lastEmotionSentAt = 0L;
         selfUidForRun = adapter.getSelfUid();
         long runStart = System.currentTimeMillis();
         long selfUid = adapter.getSelfUid();
@@ -179,16 +223,27 @@ public class DdTaskRunner {
             DdRuntime.logThrowable("能量同步异常", t);
         }
         DdEnergySummary.logToday(selfUidText);
+        adapter.setHistoryPageTimeoutMs(config.messageHistoryTimeoutMs);
         DdRuntime.log("运行", "开始执行 版本=" + version + " 账号uid=" + selfUid
                 + " 浇水=" + config.wateringEnabled
                 + " 配置群=" + config.groups.size());
         DdRuntime.log("配置", "贴贴: 扫描=" + config.maxMessagesScan + "条"
+                + " 历史页=" + config.messageHistoryPages
+                + " 历史超时=" + config.messageHistoryTimeoutMs + "ms"
                 + " 贴消息=" + emotionRangeText(config)
                 + " 每日单人能量上限=" + config.perUserDailyLimit + "g"
                 + " 每日消息上限=" + config.dailyEmotionMessageLimit
                 + " 每日人数上限=" + config.dailyEmotionUserLimit);
+        DdRuntime.log("配置", "贴贴节奏: 每分钟上限=" + config.emotionPerMinuteLimit
+                + " 最小间隔=" + config.emotionSendGapMs + "ms"
+                + " 确认超时=" + config.emotionConfirmTimeoutMs + "ms"
+                + " 查漏上限=" + config.reconcileMaxPerScan
+                + " 查漏间隔=" + config.reconcileRequestGapMs + "ms");
         DdRuntime.log("配置", "浇水: 重试=" + config.retry
-                + " 群间隔=" + config.minIntervalSeconds + "~" + config.maxIntervalSeconds + "s"
+                + " 群间隔=" + config.groupIntervalSeconds + "s"
+                + " 日榜刷新=" + (config.waterRankRefreshMinutes <= 0
+                        ? "每次" : config.waterRankRefreshMinutes + "分钟")
+                + " 仅配置群=" + config.onlyConfiguredGroups
                 + " 日浇水群=" + config.cooperateWaterList.size()
                 + " 总水量群=" + config.cooperateWaterTotalLimitList.size()
                 + " 专列群=" + config.specialWaterList.size()
@@ -237,13 +292,19 @@ public class DdTaskRunner {
         DdRuntime.log("群列表", "最新群列表缓存=" + liveGroups.size() + " 个");
         // 当天各群已给能量按接收人汇总(跨群共享 200g 上限), 贴贴过程中持续累加
         Map<Long, Integer> givenTotals = DdEmotionJournal.loadGivenTotals(selfUid);
-        // 启用钉钉后逐个群检测: 公益树榜单 + 当天贴贴消息; 有设贴/浇水配置的群再执行发送/浇水
-        List<DdConfig.Group> detectGroups = buildDetectGroups(config, liveGroups);
+        // 阶段1: 配置群先浇水再贴贴; 扫描到的消息先留着, 等贴贴全部结束后统一查漏
+        List<DdConfig.Group> configuredGroups = buildConfiguredGroups(config, liveGroups);
+        DdRuntime.log("群列表", "本轮配置群=" + configuredGroups.size()
+                + (config.onlyConfiguredGroups ? "(仅检测配置群)" : "(完成后补检测在线群)"));
         // 专列浇水优先: 先按专列列表浇水并按置顶链接递归加群, 主循环跳过已处理的群
         Set<String> specialVisited = new HashSet<>();
         runSpecialWateringChain(config, specialVisited);
-        for (int i = 0; i < detectGroups.size(); i++) {
-            DdConfig.Group group = detectGroups.get(i);
+        DdRuntime.log("执行", "阶段1/4 配置群浇水+贴贴 群=" + configuredGroups.size());
+        // cid -> 本群本轮扫描到的消息, 供阶段2统一查漏
+        Map<String, List<?>> reconcileMessages = new LinkedHashMap<>();
+        List<DdConfig.Group> reconcileGroups = new ArrayList<>();
+        for (int i = 0; i < configuredGroups.size(); i++) {
+            DdConfig.Group group = configuredGroups.get(i);
             if (group == null || group.cid == null || group.cid.isEmpty()) {
                 continue;
             }
@@ -260,16 +321,22 @@ public class DdTaskRunner {
                     + group.name + "(" + group.cid + ") 贴贴目标=" + group.targets.size());
             long groupStart = System.currentTimeMillis();
             int emotionBefore = emotionSentInRun;
+            int waterBefore = waterSentInRun;
             boolean stopWatering = false;
             try {
-                // 4. 先进群看浇水榜单, 按浇水提醒逻辑汇总后, 配置允许时再浇水/补浇
+                // 先进群看浇水榜单, 按浇水提醒逻辑汇总后, 配置允许时再浇水/补浇
                 JSONObject detail = (group.enabled && !specialVisited.contains(group.cid))
-                        ? detectWaterRank(group) : null;
+                        ? detectWaterRank(config, group) : null;
                 if (detail != null && config.wateringEnabled) {
                     stopWatering = runWatering(config, group, detail);
                 }
-                // 5. 扫描当天贴贴消息, 新贴逐条记录; 有设贴目标的群再按逻辑发送
+                // 扫描当天贴贴消息, 新贴逐条记录; 有设贴目标的群再按逻辑发送
                 List<?> messages = scanEmotionMessages(config, group);
+                if (messages != null && !messages.isEmpty()) {
+                    // 消息留到阶段2统一查漏, 避免打断浇水/贴贴的连续执行
+                    reconcileMessages.put(group.cid, messages);
+                    reconcileGroups.add(group);
+                }
                 if (group.enabled && hasEmotionTargets(group)) {
                     runEmotion(config, group, selfUid, givenTotals, messages);
                 }
@@ -283,28 +350,56 @@ public class DdTaskRunner {
                 DdRuntime.logThrowable("群异常", t);
             }
             executedGroups++;
+            boolean actioned = emotionSentInRun > emotionBefore || waterSentInRun > waterBefore;
             DdRuntime.log("执行", "完成群 " + group.name + " 用时="
                     + (System.currentTimeMillis() - groupStart) + "ms 本次贴贴="
-                    + (emotionSentInRun - emotionBefore));
+                    + (emotionSentInRun - emotionBefore)
+                    + " 浇水=" + (waterSentInRun - waterBefore)
+                    + (actioned ? "" : " 仅检测"));
             if (stopWatering) {
                 DdRuntime.log("浇水", "检测到公益树掉绑, 已停止后续群浇水");
                 break;
             }
-            if (i < detectGroups.size() - 1) {
-                sleepRandom(config.minIntervalSeconds, config.maxIntervalSeconds);
+            // 参照润森: 只有真正发生了贴贴/浇水的群之间才需要间隔, 纯检测群不等待
+            if (actioned && i < configuredGroups.size() - 1) {
+                sleepGroupInterval(config.groupIntervalSeconds);
             }
         }
+        // 阶段2: 配置群的浇水/贴贴全部结束后, 再统一执行查漏
+        runPendingReconcile(config, reconcileGroups, reconcileMessages);
+        // 阶段3: 互贴/浇水/应贴提醒
         runReminders(config, liveGroups, selfUid);
         runBeGroupReminders(config, liveGroups, selfUid);
+        // 阶段4: 最后检测未配置的在线群(只做日榜与消息记录, 不参与贴贴/浇水)
+        if (!config.onlyConfiguredGroups) {
+            List<DdConfig.Group> unconfiguredGroups = buildUnconfiguredGroups(config, liveGroups);
+            DdRuntime.log("执行", "阶段4/4 未配置群检测 群=" + unconfiguredGroups.size());
+            for (DdConfig.Group group : unconfiguredGroups) {
+                if (group == null || group.cid == null || group.cid.isEmpty()) {
+                    continue;
+                }
+                if (!liveGroups.isEmpty() && !liveGroups.containsKey(group.cid)) {
+                    continue;
+                }
+                long groupStart = System.currentTimeMillis();
+                try {
+                    detectWaterRank(config, group);
+                    scanEmotionMessages(config, group);
+                } catch (Throwable t) {
+                    DdRuntime.log("群异常", group.cid + " " + t);
+                    DdRuntime.logThrowable("群异常", t);
+                }
+                DdRuntime.log("执行", "完成检测 " + group.name + " 用时="
+                        + (System.currentTimeMillis() - groupStart) + "ms");
+            }
+        }
         DdRuntime.log("结束", "执行完成 群=" + executedGroups + " 贴贴=" + emotionSentInRun
                 + " 总用时=" + (System.currentTimeMillis() - runStart) + "ms");
     }
 
-    /**
-     * 逐个群检测的群列表: 配置群按原顺序在前, 其余在线群补在后面。
-     * 即使没有设置任何“设贴”, 也会对在线群做公益树榜单和贴贴消息检测。
-     */
-    private List<DdConfig.Group> buildDetectGroups(DdConfig config, Map<String, String> liveGroups) {
+    /** 配置群列表(去重并补全群名), 阶段1按此顺序先浇水再贴贴。 */
+    private List<DdConfig.Group> buildConfiguredGroups(DdConfig config,
+                                                       Map<String, String> liveGroups) {
         List<DdConfig.Group> result = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (DdConfig.Group group : config.groups) {
@@ -315,39 +410,86 @@ public class DdTaskRunner {
                 result.add(group);
             }
         }
+        for (DdConfig.Group group : result) {
+            fillGroupName(group, liveGroups);
+        }
+        return result;
+    }
+
+    /** 未配置的在线群列表, 阶段4最后只做检测与记录。 */
+    private List<DdConfig.Group> buildUnconfiguredGroups(DdConfig config,
+                                                         Map<String, String> liveGroups) {
+        Set<String> configured = new HashSet<>();
+        for (DdConfig.Group group : config.groups) {
+            if (group != null && group.cid != null && !group.cid.isEmpty()) {
+                configured.add(group.cid);
+            }
+        }
+        List<DdConfig.Group> result = new ArrayList<>();
         for (Map.Entry<String, String> entry : liveGroups.entrySet()) {
             String cid = entry.getKey();
-            if (cid == null || cid.isEmpty() || !seen.add(cid)) {
+            if (cid == null || cid.isEmpty() || configured.contains(cid)) {
                 continue;
             }
             DdConfig.Group group = new DdConfig.Group();
             group.cid = cid;
             group.name = entry.getValue();
             group.enabled = true;
+            fillGroupName(group, liveGroups);
             result.add(group);
         }
-        for (DdConfig.Group group : result) {
-            if ((group.name == null || group.name.isEmpty()) && liveGroups.containsKey(group.cid)) {
-                group.name = liveGroups.get(group.cid);
+        return result;
+    }
+
+    /** 阶段2: 统一对阶段1扫描到的配置群执行查漏修正。 */
+    private void runPendingReconcile(DdConfig config, List<DdConfig.Group> groups,
+                                     Map<String, List<?>> messagesMap) {
+        if (groups == null || groups.isEmpty() || config.reconcileMaxPerScan <= 0) {
+            if (groups != null && !groups.isEmpty()) {
+                DdRuntime.log("执行", "阶段2/4 查漏已关闭(上限=0), 跳过");
             }
-            if (group.name == null) {
-                group.name = "";
+            return;
+        }
+        DdRuntime.log("执行", "阶段2/4 开始查漏 群=" + groups.size()
+                + " 每群上限=" + config.reconcileMaxPerScan
+                + " 间隔=" + config.reconcileRequestGapMs + "ms");
+        long start = System.currentTimeMillis();
+        for (DdConfig.Group group : groups) {
+            List<?> messages = messagesMap == null ? null : messagesMap.get(group.cid);
+            if (messages == null || messages.isEmpty()) {
+                continue;
+            }
+            try {
+                DdEmotionJournal.reconcileEmotionDetails(group.cid, messages, adapter, lwpClient,
+                        config.reconcileMaxPerScan, config.reconcileRequestGapMs);
+            } catch (Throwable t) {
+                DdRuntime.log("查漏异常", group.cid + " " + t);
+                DdRuntime.logThrowable("查漏异常", t);
             }
         }
-        return result;
+        DdRuntime.log("执行", "阶段2/4 查漏完成 用时="
+                + (System.currentTimeMillis() - start) + "ms");
+    }
+
+    private static void fillGroupName(DdConfig.Group group, Map<String, String> liveGroups) {
+        if ((group.name == null || group.name.isEmpty()) && liveGroups.containsKey(group.cid)) {
+            group.name = liveGroups.get(group.cid);
+        }
+        if (group.name == null) {
+            group.name = "";
+        }
     }
 
     /** 扫描单群当天贴贴消息: 写入观察记录, 返回过滤后的消息供贴贴执行复用。 */
     private List<?> scanEmotionMessages(DdConfig config, DdConfig.Group group) {
         int limit = Math.max(1, config.maxMessagesScan);
         try {
-            List<?> messages = adapter.loadMessages(group.cid, limit);
+            List<?> messages = adapter.loadMessages(group.cid, limit, config.messageHistoryPages);
             messages = filterEmotionMessages(messages, config);
             ensureMemberCache(group, messages);
             DdEmotionObserver.noteMessages(group.cid, messages);
             DdEmotionJournal.noteMessages(group.cid, messages, adapter);
-            // TODO(抓包校准): 查漏修正的触发时机与节流参数（10 分钟/每次 20 条）。
-            DdEmotionJournal.reconcileEmotionDetails(group.cid, messages, adapter, lwpClient);
+            // 查漏统一放到阶段2执行(见 runPendingReconcile), 这里只做扫描记录
             int emotionTotal = DdEmotionJournal.todayTotalEnergy(group.cid);
             int participants = DdEmotionJournal.todayParticipants(group.cid);
             Long waterTotal = todayWaterEnergyByGroup.get(group.cid);
@@ -371,7 +513,7 @@ public class DdTaskRunner {
      * 发芽/公益树榜单检测: 读取合种详情与当天日榜, 输出浇水汇总。
      * 无论是否配置浇水都执行, 返回合种详情供实际浇水复用(查询失败返回 null)。
      */
-    private JSONObject detectWaterRank(DdConfig.Group group) {
+    private JSONObject detectWaterRank(DdConfig config, DdConfig.Group group) {
         try {
             JSONObject detail = lwpClient.getCooperateDetail(group.cid);
             long cooperateId = lwpClient.getCooperateId(detail);
@@ -386,8 +528,26 @@ public class DdTaskRunner {
             }
             String bizType = lwpClient.getCooperateBizType(detail);
             long remainEnergy = lwpClient.getRemainEnergy(detail);
-            JSONArray daily = DdEmotionJournal.archiveWaterRanks(
-                    group.cid, cooperateId, bizType, lwpClient, remainEnergy);
+            // 日榜/总榜按配置间隔刷新, 未到间隔时直接用上次缓存, 避免每轮都翻全部榜单页
+            long refreshMs = Math.max(0, config.waterRankRefreshMinutes) * 60000L;
+            JSONArray daily = null;
+            if (refreshMs > 0L) {
+                JSONObject cached = DdGroupCache.loadWaterRank(group.cid);
+                long cachedAt = cached == null ? 0L : cached.optLong("time", 0L);
+                if (cachedAt > 0L && System.currentTimeMillis() - cachedAt < refreshMs) {
+                    daily = cached.optJSONArray("list");
+                    if (daily == null) {
+                        daily = new JSONArray();
+                    }
+                    DdRuntime.log("浇水榜单", group.name + " 使用缓存日榜 上次查询="
+                            + ((System.currentTimeMillis() - cachedAt) / 1000L) + "秒前"
+                            + " 刷新间隔=" + config.waterRankRefreshMinutes + "分钟");
+                }
+            }
+            if (daily == null) {
+                daily = DdEmotionJournal.archiveWaterRanks(
+                        group.cid, cooperateId, bizType, lwpClient, remainEnergy);
+            }
             // 记录该合种今日总浇水能量(日榜各成员当日浇水量之和)，供贴贴汇总前输出
             long waterTotal = 0L;
             for (int value : waterRankMap(daily).values()) {
@@ -675,6 +835,12 @@ public class DdTaskRunner {
         }
         DdRuntime.log("贴贴", rtGroup(group) + " 用户=" + name + "(" + receiverUid + ")"
                 + " 当天已被 " + count + " 个好友贴过, 达到好友人数上限(" + limit + "), 跳过发送");
+        if (receiverLimitNoted.add(receiverUid)) {
+            DdRecord.record("贴贴状态", "群[" + group.name + "]成员[" + name + "]当天已被"
+                            + count + "个好友贴过，达到好友人数上限(" + limit + ")，跳过",
+                    rtGroup(group) + " " + name + "(" + receiverUid + ") 当天已被 " + count
+                            + " 个好友贴过, 达到好友人数上限(" + limit + "), 跳过发送");
+        }
         return true;
     }
 
@@ -697,7 +863,7 @@ public class DdTaskRunner {
         DdRuntime.log("贴贴", group.name + " 开始: 成员=" + group.targets.size()
                 + " 扫描=" + limit + "条 贴消息=" + emotionRangeText(config));
         List<?> messages = preloaded != null
-                ? preloaded : adapter.loadMessages(group.cid, limit);
+                ? preloaded : adapter.loadMessages(group.cid, limit, config.messageHistoryPages);
         messages = filterEmotionMessages(messages, config);
         if (messages == null || messages.isEmpty()) {
             DdRecord.record("贴贴状态", "群[" + group.name + "]无法读取消息，跳过",
@@ -730,6 +896,10 @@ public class DdTaskRunner {
             targetText.append(entry.getKey()).append(':').append(entry.getValue());
         }
         DdRuntime.log("目标", group.name + " 待处理 " + targets.size() + " 人: " + targetText);
+        // 每轮一条候选统计, 便于核对是否因消息集合缺段导致漏贴
+        DdRecord.record("贴贴候选", "群[" + group.name + "]当天消息" + messages.size() + "条，目标"
+                        + targets.size() + "人，范围=" + emotionRangeText(config),
+                rtGroup(group) + " 候选: 当天消息=" + messages.size() + " 目标=" + targets.size());
         // 统一提醒: 汇总本群未发消息/未贴满上限的成员, 最后只 @ 一条
         Map<Long, String> unifiedReminders = new LinkedHashMap<>();
         // 今天已有效贴过的消息: 当天消息取 emotion_messages, 非当天消息取 status 操作事件。
@@ -878,13 +1048,14 @@ public class DdTaskRunner {
                 if (receiverFriendLimitReached(config, receiverGivers, uid, name, group)) {
                     break;
                 }
-                awaitEmotionSlot();
+                awaitEmotionSlot(config);
                 DdRuntime.log("贴贴", rtGroup(group) + " 用户=" + name + "(" + uid + ")"
                         + " 消息=\"" + adapter.messageText(message) + "\"(" + messageId + ")"
                         + " 发送中 档位=" + tier.id + " " + tier.energy + "g 剩余=" + remaining + "g");
-                boolean success = adapter.sendEmotion(message, tier.energy);
-                if (success) {
-                    // 贴后回查: 重新拉取该消息, 确认当前账号真的贴上了该档位, 以回查结果为准
+                boolean success = adapter.sendEmotion(message, tier.energy,
+                        config.emotionConfirmTimeoutMs);
+                if (!success) {
+                    // 发送未确认时兜底回查一次, 避免误判失败
                     success = confirmEmotion(group.cid, message, messageId, tier.id, null);
                 }
                 if (success) {
@@ -945,7 +1116,7 @@ public class DdTaskRunner {
                         break;
                     }
                 }
-                sleep(2000 + (long) (Math.random() * 3000));
+                // 发送节奏统一由 awaitEmotionSlot 的每分钟上限+最小间隔控制, 不再额外固定等待
             }
             DdRuntime.log("贴贴", group.name + " " + name + "(" + uid + ") 本轮结束 已给="
                     + (budget - remaining) + "/" + budget + "g");
@@ -1025,8 +1196,16 @@ public class DdTaskRunner {
         if (candidates.isEmpty()) {
             DdRuntime.log("盲贴", group.name + "(" + group.cid + ") 时间=" + rangeText
                     + " 正则=\"" + regex + "\" 无匹配消息");
+            DdRecord.record("贴贴候选", "群[" + group.name + "]当天消息" + messages.size()
+                            + "条，匹配0条（正则=\"" + regex + "\"）",
+                    rtGroup(group) + " 盲贴候选: 当天消息=" + messages.size() + " 匹配=0");
             return;
         }
+        // 每轮一条候选统计, 便于核对是否因消息集合缺段导致漏贴
+        DdRecord.record("贴贴候选", "群[" + group.name + "]当天消息" + messages.size() + "条，匹配"
+                        + candidates.size() + "条，每消息" + perMessage + "g",
+                rtGroup(group) + " 盲贴候选: 当天消息=" + messages.size()
+                        + " 匹配=" + candidates.size() + " 每消息=" + perMessage + "g");
         // 从新到旧贴, 与互贴一致
         Collections.sort(candidates, new Comparator<Object>() {
             @Override
@@ -1083,12 +1262,13 @@ public class DdTaskRunner {
                 userLimitSkipped.add(uid);
                 continue;
             }
-            awaitEmotionSlot();
+            awaitEmotionSlot(config);
             DdRuntime.log("盲贴", rtGroup(group) + " 用户=" + name + "(" + uid + ")"
                     + " 消息=\"" + text + "\"(" + messageId + ")"
                     + " 发送中 档位=" + tier.id + " " + tier.energy + "g");
-            boolean success = adapter.sendEmotion(message, tier.energy);
-            if (success) {
+            boolean success = adapter.sendEmotion(message, tier.energy,
+                    config.emotionConfirmTimeoutMs);
+            if (!success) {
                 success = confirmEmotion(group.cid, message, messageId, tier.id, "盲贴");
             }
             if (success) {
@@ -1127,7 +1307,6 @@ public class DdTaskRunner {
                                         : " (当日第" + msgFails + "次失败)"));
                 failed++;
             }
-            sleep(2000 + (long) (Math.random() * 3000));
         }
         DdRuntime.log("盲贴", group.name + " 结束: 匹配=" + candidates.size()
                 + " 成功=" + sent + " 失败=" + failed);
@@ -1277,13 +1456,14 @@ public class DdTaskRunner {
             if (dailyCheck != EMOTION_LIMIT_OK) {
                 return;
             }
-            awaitEmotionSlot();
+            awaitEmotionSlot(config);
             DdRuntime.log("贴贴", rtGroup(group) + " 用户=" + name + "(" + uid + ")"
                     + " 消息=\"" + adapter.messageText(candidate) + "\"(" + id + ")"
                     + " 贴过补充发送中 档位=" + tier.id + " " + tier.energy + "g(不重复计能量)");
-            boolean success = adapter.sendEmotion(candidate, tier.energy);
-            if (success) {
-                // 贴过补充同样先回查确认, 未确认按失败处理
+            boolean success = adapter.sendEmotion(candidate, tier.energy,
+                    config.emotionConfirmTimeoutMs);
+            if (!success) {
+                // 贴过补充同样兜底回查确认, 仍未确认按失败处理
                 success = confirmEmotion(group.cid, candidate, id, tier.id, "贴过补充");
             }
             if (success) {
@@ -1308,7 +1488,6 @@ public class DdTaskRunner {
                     return;
                 }
             }
-            sleep(2000 + (long) (Math.random() * 3000));
         }
     }
 
@@ -1601,6 +1780,10 @@ public class DdTaskRunner {
             if (group == null || group.cid == null || group.cid.isEmpty()) {
                 continue;
             }
+            if (!group.beRemindEnabled) {
+                DdRuntime.log("应贴提醒", group.name + " 未开启提醒, 跳过");
+                continue;
+            }
             if (group.beRemindMode == null || "none".equals(group.beRemindMode)) {
                 continue;
             }
@@ -1618,7 +1801,7 @@ public class DdTaskRunner {
     /** 是否有任一启用了群级应贴提醒的群 */
     private boolean hasBeGroupReminder(DdConfig config) {
         for (DdConfig.Group group : config.groups) {
-            if (group != null && group.beRemindMode != null
+            if (group != null && group.beRemindEnabled && group.beRemindMode != null
                     && !"none".equals(group.beRemindMode)) {
                 return true;
             }
@@ -1642,7 +1825,8 @@ public class DdTaskRunner {
         if (targets.isEmpty()) {
             return;
         }
-        List<?> messages = adapter.loadMessages(group.cid, Math.max(1, config.maxMessagesScan));
+        List<?> messages = adapter.loadMessages(group.cid,
+                Math.max(1, config.maxMessagesScan), config.messageHistoryPages);
         messages = filterTodayMessages(messages);
         if (!hasUserMessage(group.cid, messages, selfUid)) {
             DdRuntime.log("提醒", group.name + " 我没有可贴消息, 跳过消息未被贴提醒");
@@ -1717,7 +1901,8 @@ public class DdTaskRunner {
         if (memberNames.isEmpty()) {
             return;
         }
-        List<?> messages = adapter.loadMessages(group.cid, Math.max(1, config.maxMessagesScan));
+        List<?> messages = adapter.loadMessages(group.cid,
+                Math.max(1, config.maxMessagesScan), config.messageHistoryPages);
         messages = filterTodayMessages(messages);
         if (messages.isEmpty()) {
             DdRuntime.log("提醒", group.name + " 无法读取消息, 跳过应贴提醒");
@@ -1966,6 +2151,9 @@ public class DdTaskRunner {
 
     /** 群级应贴提醒: 进入时间范围后每天只提醒一次。 */
     private void remindBeGroup(DdConfig config, DdConfig.Group group, long selfUid) {
+        if (!group.beRemindEnabled) {
+            return;
+        }
         if (group.beRemindMode == null || "none".equals(group.beRemindMode)) {
             return;
         }
@@ -2024,7 +2212,8 @@ public class DdTaskRunner {
     private Map<Long, Integer> countTodayMessages(DdConfig config, DdConfig.Group group) {
         Map<Long, Integer> counts = new LinkedHashMap<>();
         try {
-            List<?> messages = adapter.loadMessages(group.cid, Math.max(1, config.maxMessagesScan));
+            List<?> messages = adapter.loadMessages(group.cid,
+                Math.max(1, config.maxMessagesScan), config.messageHistoryPages);
             messages = filterTodayMessages(messages);
             for (Object message : messages) {
                 if (message == null || !adapter.isUsable(message)) {
@@ -2356,6 +2545,9 @@ public class DdTaskRunner {
         if (config.waterContinueOver200) {
             // 超200人继续浇水: 跳过 canUserWatering 检查直接浇水
             DdRuntime.log(tag, group.name + " 已开启超200人继续浇水, 跳过 canUserWatering 检查");
+        } else if (canWaterConfirmedToday(group.cid)) {
+            // 当天已确认过可浇水, 省掉一次服务端检查
+            DdRuntime.log(tag, group.name + " 今日已确认可浇水, 跳过 canUserWatering 查询");
         } else {
             Boolean can = lwpClient.canUserWatering(group.cid, cooperateId, bizType);
             DdRuntime.log(tag, group.name + " canUserWatering=" + can);
@@ -2363,6 +2555,9 @@ public class DdTaskRunner {
                 DdRecord.record(act, "群[" + group.name + "]当前不可浇水",
                         rtGroup(group) + " 当前不可浇水(canUserWatering=false)");
                 return false;
+            }
+            if (Boolean.TRUE.equals(can)) {
+                canWaterOkAt.put(group.cid, System.currentTimeMillis());
             }
         }
         long amount = dailyTarget - usedToday;
@@ -2435,23 +2630,29 @@ public class DdTaskRunner {
         }
         DdRuntime.log("浇水", group.name + " 请求浇水 cid=" + group.cid
                 + " cooperateId=" + cooperateId + " energy=" + amount);
-        JSONObject response = waterWithRetry(config.retry, group.cid, cooperateId, (int) amount, bizType);
-        if (response == null) {
-            DdRecord.record("浇水失败", "群[" + group.name + "]我浇水失败（无响应）",
-                    rtGroup(group) + " 无响应");
+        JSONObject response = waterWithRetry(config.retry, group.cid, cooperateId, (int) amount, bizType, usedToday);
+        if (response == null || !response.optBoolean("success", true)) {
+            // 失败补偿: 超时或回包失败时服务端可能已实际到账, 以服务端今日已浇量增量为准确认并补记统计
+            if (reconcileWateringByServer(group, cooperateId, bizType, usedToday, dailyTarget, successAct) > 0L) {
+                return false;
+            }
+            if (response == null) {
+                DdRecord.record("浇水失败", "群[" + group.name + "]我浇水失败（无响应）",
+                        rtGroup(group) + " 无响应");
+            } else {
+                DdWater.log("浇水失败", "群[" + group.name + "]我浇水失败（"
+                                + response.optString("errorMsg", response.toString()) + "）",
+                        rtGroup(group) + " " + response.optString("errorMsg", response.toString()));
+            }
             return false;
         }
-        if (!response.optBoolean("success", true)) {
-            DdWater.log("浇水失败", "群[" + group.name + "]我浇水失败（"
-                            + response.optString("errorMsg", response.toString()) + "）",
-                    rtGroup(group) + " " + response.optString("errorMsg", response.toString()));
-            return false;
-        }
-        // 本次浇水成功后累加合种今日总浇水能量，贴贴汇总前的统计同步反映最新值
-        Long waterBefore = todayWaterEnergyByGroup.get(group.cid);
-        todayWaterEnergyByGroup.put(group.cid, (waterBefore == null ? 0L : waterBefore) + amount);
         long wateringId = lwpClient.parseWateringId(response);
         if (wateringId <= 0L) {
+            if (reconcileWateringByServer(group, cooperateId, bizType, usedToday, dailyTarget, successAct) > 0L) {
+                return false;
+            }
+            Long beforeZero = todayWaterEnergyByGroup.get(group.cid);
+            todayWaterEnergyByGroup.put(group.cid, (beforeZero == null ? 0L : beforeZero) + amount);
             DdRuntime.log("浇水", group.name + " 未返回 wateringId, 跳过结果校验");
             if (special) {
                 DdWater.log(successAct, "群[" + group.name + "]我浇水" + amount + "g（"
@@ -2470,13 +2671,19 @@ public class DdTaskRunner {
         }
         int verify = lwpClient.verifyWatering(wateringId, group.cid, cooperateId, bizType);
         if (verify < 0) {
+            // 掉绑前补查一次服务端今日已浇量, 若本次实际已到账仍要补记统计, 避免漏记
+            reconcileWateringByServer(group, cooperateId, bizType, usedToday, dailyTarget, successAct);
             DdRecord.record("浇水掉绑", "群[" + group.name + "]我浇水校验掉绑，停止后续群",
                     rtGroup(group) + " wateringId=" + wateringId
                             + " 校验返回 AUTH_CANCEL_ALIPAY, 停止后续群");
             return true;
         }
-        // 请求成功且未掉绑, 按本次浇水量计入钉钉侧公益林统计
+        // 请求成功且未掉绑, 按本次浇水量计入钉钉侧公益林统计, 并累加合种今日总浇水能量
+        // (贴贴汇总前的统计同步反映最新值)
+        Long waterBefore = todayWaterEnergyByGroup.get(group.cid);
+        todayWaterEnergyByGroup.put(group.cid, (waterBefore == null ? 0L : waterBefore) + amount);
         DdStatistics.addWatering((int) amount);
+        waterSentInRun++;
         if (verify > 0) {
             String nick = selfNick();
             String nickSuffix = nick.isEmpty() ? "" : "#[" + nick + "]";
@@ -2504,15 +2711,23 @@ public class DdTaskRunner {
             }
         }
         if (config.waterMuteGroup) {
-            // 群消息免打扰: 浇水成功后对该群开启消息免打扰
+            // 群消息免打扰: 浇水成功后对该群开启消息免打扰, 仅在原本接收提醒、本次改为免打扰时提醒一次
+            Boolean notifyEnabled = adapter.isConversationNotificationEnabled(group.cid);
             boolean muted = adapter.setConversationNotificationOff(group.cid, true);
-            DdRuntime.log("群免打扰", group.name + " 设置消息免打扰=" + muted);
-            if (muted) {
+            if (muted && !Boolean.FALSE.equals(notifyEnabled)) {
                 DdWater.log("群免打扰", "群[" + group.name + "]已设置消息免打扰",
                         rtGroup(group) + " 已设置消息免打扰");
             }
         }
-        long daily = lwpClient.queryDailyTotalEnergy(group.cid, cooperateId, bizType);
+        Long knownDaily = todayWaterEnergyByGroup.get(group.cid);
+        long daily;
+        if (knownDaily != null && knownDaily > 0L) {
+            // 复用日榜汇总(浇水成功后已累加本次), 省掉一次服务端总水量查询
+            daily = knownDaily;
+            DdRuntime.log("浇水", group.name + " 今日总浇水量复用日榜=" + daily + "g");
+        } else {
+            daily = lwpClient.queryDailyTotalEnergy(group.cid, cooperateId, bizType);
+        }
         DdRecord.record("浇水日榜", "群[" + group.name + "]今日总浇水量"
                         + (daily >= 0L ? daily + "g" : "查询失败"),
                 rtGroup(group) + " 今日总浇水量=" + (daily >= 0L ? daily + "g" : "查询失败"));
@@ -2561,7 +2776,7 @@ public class DdTaskRunner {
         int maxDepth = config.specialMaxDepth > 0 ? config.specialMaxDepth : 5;
         int maxJoin = config.specialMaxJoin > 0 ? config.specialMaxJoin : 10;
         try {
-            JSONObject detail = detectWaterRank(group);
+            JSONObject detail = detectWaterRank(config, group);
             if (detail != null && runWateringInternal(config, group, detail, target, target, true)) {
                 return true;
             }
@@ -2686,7 +2901,8 @@ public class DdTaskRunner {
         return nick == null ? "" : nick.trim();
     }
 
-    private JSONObject waterWithRetry(int retry, String cid, long cooperateId, int energy, String bizType) {
+    private JSONObject waterWithRetry(int retry, String cid, long cooperateId, int energy, String bizType,
+                                      long baselineUsed) {
         JSONObject response = null;
         int attempts = Math.max(0, retry) + 1;
         for (int i = 0; i < attempts; i++) {
@@ -2698,12 +2914,45 @@ public class DdTaskRunner {
                 return response;
             }
             if (i < attempts - 1) {
+                // 重试前先查服务端今日已浇量: 上一次请求实际已到账时不能再浇, 避免重复浇水
+                long afterUsed = lwpClient.queryDailyTotalEnergy(cid, cooperateId, bizType);
+                if (afterUsed > baselineUsed) {
+                    DdRuntime.log("浇水", "上次请求失败但服务端今日已浇已增加 " + (afterUsed - baselineUsed)
+                            + "g(基准" + baselineUsed + "→" + afterUsed + "), 停止重试避免重复浇水");
+                    return response;
+                }
                 DdRuntime.log("等待", "浇水失败重试间隔 1000ms");
                 sleep(1000);
             }
         }
         DdRuntime.log("浇水", "浇水请求全部失败, 共 " + attempts + " 次");
         return response;
+    }
+
+    /**
+     * 浇水返回失败/未确认/掉绑时补查服务端今日已浇量, 若较浇水前有增量则按增量补记统计与成功日志。
+     *
+     * @return 补查到的实际到账能量, 未到账或查询失败返回 0
+     */
+    private long reconcileWateringByServer(DdConfig.Group group, long cooperateId, String bizType,
+                                           long baselineUsed, int dailyTarget, String successAct) {
+        long afterUsed = lwpClient.queryDailyTotalEnergy(group.cid, cooperateId, bizType);
+        if (afterUsed < 0L || afterUsed <= baselineUsed) {
+            return 0L;
+        }
+        long applied = afterUsed - baselineUsed;
+        DdStatistics.addWatering((int) applied);
+        waterSentInRun++;
+        Long before = todayWaterEnergyByGroup.get(group.cid);
+        todayWaterEnergyByGroup.put(group.cid, (before == null ? 0L : before) + applied);
+        String nick = selfNick();
+        String nickSuffix = nick.isEmpty() ? "" : "#[" + nick + "]";
+        DdWater.log(successAct, "群[" + group.name + "]我浇水" + applied + "g（"
+                        + afterUsed + "/" + dailyTarget + "g）校验=服务端补查确认" + nickSuffix,
+                rtGroup(group) + " cooperateId=" + cooperateId + " 本次=" + applied
+                        + " 今日=" + afterUsed + "/" + dailyTarget
+                        + " 校验=服务端补查确认");
+        return applied;
     }
 
     /**
@@ -2745,11 +2994,13 @@ public class DdTaskRunner {
         return 0L;
     }
 
-    private void sleepRandom(int minSeconds, int maxSeconds) {
-        int min = Math.max(0, minSeconds);
-        int max = Math.max(min, maxSeconds);
-        long millis = min * 1000L + (long) (Math.random() * (max - min + 1) * 1000L);
-        DdRuntime.log("等待", "群间隔 " + millis + "ms (配置 " + min + "~" + max + "s)");
+    /** 有实际贴贴/浇水的群之间固定等待指定秒数, 0 表示不等待。 */
+    private void sleepGroupInterval(int seconds) {
+        long millis = Math.max(0, seconds) * 1000L;
+        if (millis <= 0L) {
+            return;
+        }
+        DdRuntime.log("等待", "群间隔 " + millis + "ms");
         sleep(millis);
     }
 
@@ -2806,13 +3057,13 @@ public class DdTaskRunner {
             targetUid = entry.getKey();
             targetName = entry.getValue();
         }
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 0; attempt < 2; attempt++) {
             if (selfMessageExistsAfter(config, group, selfUidForRun, since,
                     content, targetName, targetUid)) {
                 return true;
             }
-            if (attempt < 2) {
-                sleep(2000);
+            if (attempt < 1) {
+                sleep(1000);
             }
         }
         return false;
@@ -2827,7 +3078,7 @@ public class DdTaskRunner {
         }
         try {
             int limit = Math.max(1, config.maxMessagesScan);
-            List<?> messages = adapter.loadMessages(group.cid, limit);
+            List<?> messages = adapter.loadMessages(group.cid, limit, config.messageHistoryPages);
             messages = filterTodayMessages(messages);
             for (Object message : messages) {
                 if (message == null || adapter.senderId(message) != selfUid) {

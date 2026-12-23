@@ -56,6 +56,18 @@ def replace_once(path: Path, old: str, new: str, label: str):
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
+def replace_one_of(path: Path, pairs, label: str):
+    """Accept multiple old-anchor variants; skip if any new form already present."""
+    text = path.read_text(encoding="utf-8")
+    if any(new in text for _, new in pairs):
+        return
+    matched = [(o, n) for o, n in pairs if text.count(o) == 1]
+    if len(matched) != 1:
+        raise PatchError(f"{path}: [{label}] anchor variants matched={len(matched)}")
+    old, new = matched[0]
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
 def copy_panel(panel_from: Path, source: Path):
     for rel in PANEL_FILES:
         src = panel_from / rel
@@ -91,30 +103,60 @@ def patch_main_activity(source: Path):
         "        accountStatistics = new HomeAccountStatistics(this);\n",
         "MainActivity onCreate",
     )
-    replace_once(
+    replace_one_of(
         p,
-        "                        case \"io.github.Dragon813.sesame.update\":\n"
-        "                            Statistics.load();\n"
-        "                            tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
-        "                            break;\n",
-        "                        case \"io.github.Dragon813.sesame.update\":\n"
-        "                            Statistics.load();\n"
-        "                            tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
-        "                            if (hasPermissions) {\n"
-        "                                accountStatistics.refresh();\n"
-        "                            }\n"
-        "                            break;\n",
+        [
+            (
+                "                        case \"io.github.Dragon813.sesame.update\":\n"
+                "                            Statistics.load();\n"
+                "                            tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
+                "                            break;\n",
+                "                        case \"io.github.Dragon813.sesame.update\":\n"
+                "                            Statistics.load();\n"
+                "                            tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
+                "                            if (hasPermissions) {\n"
+                "                                accountStatistics.refresh();\n"
+                "                            }\n"
+                "                            break;\n",
+            ),
+            (
+                "                        case \"io.github.Dragon813.sesame.update\":\n"
+                "                            Statistics.load();\n"
+                "                            setStatisticsText();\n"
+                "                            break;\n",
+                "                        case \"io.github.Dragon813.sesame.update\":\n"
+                "                            Statistics.load();\n"
+                "                            setStatisticsText();\n"
+                "                            if (hasPermissions) {\n"
+                "                                accountStatistics.refresh();\n"
+                "                            }\n"
+                "                            break;\n",
+            ),
+        ],
         "MainActivity broadcast refresh",
     )
-    replace_once(
+    replace_one_of(
         p,
-        "                Statistics.load();\n"
-        "                Statistics.updateDay(Calendar.getInstance());\n"
-        "                tvStatistics.setText(Statistics.getText(MainActivity.this));\n",
-        "                Statistics.load();\n"
-        "                Statistics.updateDay(Calendar.getInstance());\n"
-        "                tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
-        "                accountStatistics.refresh();\n",
+        [
+            (
+                "                Statistics.load();\n"
+                "                Statistics.updateDay(Calendar.getInstance());\n"
+                "                tvStatistics.setText(Statistics.getText(MainActivity.this));\n",
+                "                Statistics.load();\n"
+                "                Statistics.updateDay(Calendar.getInstance());\n"
+                "                tvStatistics.setText(Statistics.getText(MainActivity.this));\n"
+                "                accountStatistics.refresh();\n",
+            ),
+            (
+                "                Statistics.load();\n"
+                "                Statistics.updateDay(Calendar.getInstance());\n"
+                "                setStatisticsText();\n",
+                "                Statistics.load();\n"
+                "                Statistics.updateDay(Calendar.getInstance());\n"
+                "                setStatisticsText();\n"
+                "                accountStatistics.refresh();\n",
+            ),
+        ],
         "MainActivity onResume refresh",
     )
     # 主面板按钮恢复为: 好友统计 / 信息记录 (不是钉钉贴水入口)
@@ -267,18 +309,50 @@ def patch_extensions(source: Path):
 
 def patch_tasks(source: Path):
     p = source / "app/src/main/java/io/github/Dragon813/sesame/model/task/antMember/AntMember.java"
-    replace_once(
+    replace_one_of(
         p,
-        "                        pointTreasureBox.getValue());\n"
-        "            }\n"
-        "        }\n"
-        "        catch (Throwable t) {",
-        "                        pointTreasureBox.getValue());\n"
-        "            }\n"
-        "            // 会员积分账本同步(移植)\n"
-        "            MemberPointLedger.sync(false);\n"
-        "        }\n"
-        "        catch (Throwable t) {",
+        [
+            (
+                "                        pointTreasureBox.getValue());\n"
+                "            }\n"
+                "        }\n"
+                "        catch (Throwable t) {",
+                "                        pointTreasureBox.getValue());\n"
+                "            }\n"
+                "            // 会员积分账本同步(移植)\n"
+                "            MemberPointLedger.sync(false);\n"
+                "        }\n"
+                "        catch (Throwable t) {",
+            ),
+            (
+                "                        pointTreasureBox.getValue());\n"
+                "            }\n"
+                "            // 芝麻粒乐游记(放在最后执行, 避免长耗时任务拖住前面的会员功能)\n"
+                "            if (sesameLeYouJi.getEnabledField().getValue()) {\n"
+                "                sesameLeYouJi.run();\n"
+                "            }\n"
+                "            // 赚工分\n"
+                "            if (zhuanGongFen.getEnabledField().getValue()) {\n"
+                "                zhuanGongFen.run();\n"
+                "            }\n"
+                "        }\n"
+                "        catch (Throwable t) {",
+                "                        pointTreasureBox.getValue());\n"
+                "            }\n"
+                "            // 芝麻粒乐游记(放在最后执行, 避免长耗时任务拖住前面的会员功能)\n"
+                "            if (sesameLeYouJi.getEnabledField().getValue()) {\n"
+                "                sesameLeYouJi.run();\n"
+                "            }\n"
+                "            // 赚工分\n"
+                "            if (zhuanGongFen.getEnabledField().getValue()) {\n"
+                "                zhuanGongFen.run();\n"
+                "            }\n"
+                "            // 会员积分账本同步(移植)\n"
+                "            MemberPointLedger.sync(false);\n"
+                "        }\n"
+                "        catch (Throwable t) {",
+            ),
+        ],
         "AntMember sync",
     )
     p = source / "app/src/main/java/io/github/Dragon813/sesame/model/task/antOrchard/AntOrchard.java"

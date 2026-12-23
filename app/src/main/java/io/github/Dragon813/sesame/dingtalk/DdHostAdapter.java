@@ -54,6 +54,14 @@ public class DdHostAdapter {
     /** 退群消息里使用的本人昵称, 批量退群时避免反复查资料 */
     private volatile String selfDisplayName;
 
+    /** 服务端历史消息单页等待超时毫秒, 由执行器按配置刷新 */
+    private volatile long historyPageTimeoutMs = 3000L;
+
+    /** 设置服务端历史单页等待超时, 非法值回退 3000ms。 */
+    public void setHistoryPageTimeoutMs(long timeoutMs) {
+        this.historyPageTimeoutMs = timeoutMs > 0L ? timeoutMs : 3000L;
+    }
+
     private boolean messageServiceLogged;
 
     public DdHostAdapter(ClassLoader classLoader, DdVersionProfile profile) {
@@ -1246,6 +1254,29 @@ public class DdHostAdapter {
     }
 
     /**
+     * 查询会话当前是否开启消息提醒(即未免打扰), 用于区分「本次才改为免打扰」。
+     *
+     * @return true=接收消息提醒, false=已免打扰, null=未能读取
+     */
+    public Boolean isConversationNotificationEnabled(String cid) {
+        Object conversation = queryConversation(cid);
+        if (conversation == null) {
+            return null;
+        }
+        Method method = findMethod(conversation.getClass(), "isNotificationEnabled");
+        if (method == null) {
+            return null;
+        }
+        try {
+            method.setAccessible(true);
+            Object value = method.invoke(conversation);
+            return value instanceof Boolean ? (Boolean) value : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
      * 回退方案: 读取会话的 getMembers 回调。
      */
     private void fetchMembers(Object conversation, List<Object> members) {
@@ -1785,6 +1816,15 @@ public class DdHostAdapter {
      * 取不到时再退回会话对象上的同步列表方法。</p>
      */
     public List<?> loadMessages(String cid, int limit) {
+        return loadMessages(cid, limit, 10);
+    }
+
+    /**
+     * 拉取群消息, 服务端历史翻页页数可配(参照润森: 只翻必要的页)。
+     *
+     * @param maxHistoryPages 服务端历史最多翻几页, 0 表示不翻服务端历史
+     */
+    public List<?> loadMessages(String cid, int limit, int maxHistoryPages) {
         if (cid == null || cid.isEmpty()) {
             return Collections.emptyList();
         }
@@ -1802,8 +1842,11 @@ public class DdHostAdapter {
         int pages = 1;
         int added = appendNew(page, merged, seen);
         DdRuntime.log("消息", "cid=" + cid + " 第1页 " + page.size() + " 条, 新增 " + added);
+        // 服务端历史可用时, 缓存只保留最新一页作为起点, 其余全部交给连续的历史翻页;
+        // 缓存分页与历史页交叉会拼出时间断层, 导致当天消息缺段(贴贴漏贴)
+        boolean cachePaging = maxHistoryPages <= 0;
         // 以最后一条为锚点继续翻页, 最多 5 页, 直到没有新消息或达到扫描上限
-        while (added > 0 && merged.size() < limit && pages < 5) {
+        while (cachePaging && added > 0 && merged.size() < limit && pages < 5) {
             Object anchor = merged.get(merged.size() - 1);
             page = scanMessageCache(cache, cid, anchor);
             if (page.isEmpty()) {
@@ -1823,7 +1866,15 @@ public class DdHostAdapter {
         }
         // 本地缓存分页结束仍可能缺当天更早的消息, 继续走宿主服务端历史接口按锚点向前翻页
         int historyPages = 0;
-        while (merged.size() < limit && historyPages < 10) {
+        int historyPageLimit = Math.max(0, maxHistoryPages);
+        if (historyPageLimit > 0) {
+            // 页数跟随扫描条数自动补足(每页 100 条), 上限沿用原来的 10 页,
+            // 避免把“每次扫描消息条数”调大后因翻页不足导致贴贴数据不全
+            int neededPages = (limit + 99) / 100;
+            historyPageLimit = Math.min(10, Math.max(historyPageLimit, neededPages));
+        }
+        int historyAddedTotal = 0;
+        while (merged.size() < limit && historyPages < historyPageLimit) {
             Object anchor = oldestMessage(merged);
             if (anchor == null) {
                 break;
@@ -1831,6 +1882,7 @@ public class DdHostAdapter {
             page = loadHistoryMessages(cid, anchor, 100);
             int historyAdded = appendNew(page, merged, seen);
             historyPages++;
+            historyAddedTotal += historyAdded;
             DdRuntime.log("消息", "cid=" + cid + " 服务端历史第" + historyPages + "页 "
                     + page.size() + " 条, 新增 " + historyAdded);
             if (page.isEmpty() || historyAdded == 0) {
@@ -1841,6 +1893,44 @@ public class DdHostAdapter {
                 // 已翻到当天之前, 不再继续
                 break;
             }
+        }
+        if (maxHistoryPages > 0 && historyAddedTotal == 0 && merged.size() < limit) {
+            // 服务端历史拿不到数据时回退到缓存分页, 保证仍有消息可贴
+            while (added > 0 && merged.size() < limit && pages < 5) {
+                Object anchor = merged.get(merged.size() - 1);
+                page = scanMessageCache(cache, cid, anchor);
+                if (page.isEmpty()) {
+                    break;
+                }
+                added = appendNew(page, merged, seen);
+                pages++;
+                DdRuntime.log("消息", "cid=" + cid + " 缓存回退第" + pages + "页 "
+                        + page.size() + " 条, 新增 " + added);
+                if (added == 0) {
+                    break;
+                }
+            }
+        }
+        // 统一按时间倒序整理, 缓存页与历史页混在一起时也能得到连续的时间线
+        sortByCreatedDesc(merged);
+        // 断层补页: 当天消息之间出现明显空档, 说明拼出来的消息集合缺了一段,
+        // 以空档上沿(较新那条)为锚点再补一页, 最多补 2 页
+        int gapFills = 0;
+        while (gapFills < 2 && merged.size() < limit) {
+            Object gapAnchor = findTodayGapAnchor(merged);
+            if (gapAnchor == null) {
+                break;
+            }
+            page = loadHistoryMessages(cid, gapAnchor, 100);
+            int gapAdded = appendNew(page, merged, seen);
+            gapFills++;
+            historyPages++;
+            DdRuntime.log("消息", "cid=" + cid + " 断层补页 " + page.size()
+                    + " 条, 新增 " + gapAdded);
+            if (page.isEmpty() || gapAdded == 0) {
+                break;
+            }
+            sortByCreatedDesc(merged);
         }
         long newest = 0L;
         long oldest = 0L;
@@ -1899,6 +1989,44 @@ public class DdHostAdapter {
             }
         }
         return oldest;
+    }
+
+    /** 消息时间空档阈值: 相邻两条超过该间隔视为拼出来了断层。 */
+    private static final long MESSAGE_GAP_MS = 2 * 60 * 1000L;
+
+    private void sortByCreatedDesc(List<Object> messages) {
+        java.util.Collections.sort(messages, new java.util.Comparator<Object>() {
+            @Override
+            public int compare(Object left, Object right) {
+                return Long.compare(createdTime(right), createdTime(left));
+            }
+        });
+    }
+
+    /**
+     * 找出当天消息里的时间断层, 返回断层上沿(较新那条)作为补页锚点。
+     *
+     * <p>列表需按时间倒序; 只在当天范围内判断, 翻到昨天即视为已覆盖完整, 返回 null。</p>
+     */
+    private Object findTodayGapAnchor(List<Object> messages) {
+        long todayStart = startOfTodayMillis();
+        Object previous = null;
+        long previousTime = 0L;
+        for (Object message : messages) {
+            long created = createdTime(message);
+            if (created <= 0L) {
+                continue;
+            }
+            if (created < todayStart) {
+                return null;
+            }
+            if (previousTime > 0L && previousTime - created > MESSAGE_GAP_MS) {
+                return previous;
+            }
+            previous = message;
+            previousTime = created;
+        }
+        return null;
     }
 
     private long startOfTodayMillis() {
@@ -1972,7 +2100,7 @@ public class DdHostAdapter {
             }
             target.setAccessible(true);
             target.invoke(conversation, param, callback);
-            latch.await(6L, TimeUnit.SECONDS);
+            latch.await(Math.max(500L, historyPageTimeoutMs), TimeUnit.MILLISECONDS);
             if (holder[0] != null) {
                 return holder[0];
             }
@@ -3014,6 +3142,14 @@ public class DdHostAdapter {
      * 按档位发送贴贴, energy 为档位能量(1/3/5/10/66/99)。成功返回 true。
      */
     public boolean sendEmotion(Object message, int energy) {
+        return sendEmotion(message, energy, 8000L);
+    }
+
+    /**
+     * 按档位发送贴贴, 发送后按 confirmTimeoutMs 等待 SDK 回写 localEmotion 确认结果。
+     * confirmTimeoutMs=0 表示发送即走不等待确认(参照润森实现), 直接按成功返回。
+     */
+    public boolean sendEmotion(Object message, int energy, long confirmTimeoutMs) {
         if (!isEmotionSupported()) {
             DdRuntime.log("贴贴", "当前钉钉版本未适配发送类, 跳过 energy=" + energy);
             return false;
@@ -3108,10 +3244,15 @@ public class DdHostAdapter {
                             + " emotion=" + tier.id + " energy=" + tier.energy);
                     // listener 为 null 时 SDK 仍会异步提交并回写 localEmotion,
                     // 等待回写后查询消息的 emotionIds, 确认是否真的贴上, 避免误报成功
-                    long deadline = System.currentTimeMillis() + 8000L;
+                    if (confirmTimeoutMs <= 0L) {
+                        DdRuntime.log("贴贴结果", "发送成功(不确认, 发送即走) messageId="
+                                + messageId(message) + " 档位=" + tier.energy + "g");
+                        return true;
+                    }
+                    long deadline = System.currentTimeMillis() + confirmTimeoutMs;
                     while (System.currentTimeMillis() < deadline) {
                         try {
-                            Thread.sleep(400L);
+                            Thread.sleep(200L);
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                             break;
