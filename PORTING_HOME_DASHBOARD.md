@@ -47,6 +47,7 @@ python F:/AI/Sesame-GR-dev/tools/port_home_dashboard.py \
 - `Toast` 非 hooked 进程回退（修配置页 `NoClassDefFoundError: ApplicationHook`）
 - 本地定制：去全局水印、去 QQ 群提示
 - 主面板按钮保持「好友统计 / 信息记录」；提示弹窗收进三点菜单「提示」
+- 包名改为 `io.github.dufq057.sesame`（默认 `--app-id`），同步改 3 处 `MODULE_PACKAGE` 常量
 
 ### 4. 检查上游新 UI
 
@@ -111,5 +112,6 @@ git push origin feature/v<新版>-home-dashboard   # 或 main
 ## 注意
 
 - 官方签名是 TESTALIA，本地是 `dufq-sesame.jks`；**签名不同，必须先卸载旧包再安装**（配置在 `Android/media` 下，卸载不丢）。
+- 自 v2.1.6 起默认包名为 `io.github.dufq057.sesame`（`--app-id` 可改），与官方 `io.github.Dragon813.sesame` 不同，可并存安装；LSPosed 需为新包名重新勾选支付宝。
 - 新版如果改了 `activity_main.xml` 的按钮 id/语义，需要手动对应（例如 v2.1.2 曾把好友统计/信息记录改成钉钉贴水，本仓库已恢复成旧语义）。
 - `versionCode` 是 `git rev-list --count HEAD`；在非 git 目录构建会是 1，可能触发 `INSTALL_FAILED_VERSION_DOWNGRADE`，务必在仓库内构建。
