@@ -21,7 +21,7 @@ android {
     compileSdk 34
     namespace 'io.github.Dragon813.sesame'
     defaultConfig {
-        applicationId "io.github.Dragon813.sesame"
+        applicationId "io.github.dufq057.sesame"
         minSdk 21
         //noinspection ExpiredTargetSdkVersion
         targetSdk 34

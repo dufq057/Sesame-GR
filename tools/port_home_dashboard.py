@@ -48,7 +48,7 @@ class PatchError(RuntimeError):
 
 def replace_once(path: Path, old: str, new: str, label: str):
     text = path.read_text(encoding="utf-8")
-    if new in text:
+    if new and new in text:
         return  # 已打过
     count = text.count(old)
     if count != 1:
@@ -56,13 +56,15 @@ def replace_once(path: Path, old: str, new: str, label: str):
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def replace_one_of(path: Path, pairs, label: str):
+def replace_one_of(path: Path, pairs, label: str, required: bool = True):
     """Accept multiple old-anchor variants; skip if any new form already present."""
     text = path.read_text(encoding="utf-8")
     if any(new in text for _, new in pairs):
         return
     matched = [(o, n) for o, n in pairs if text.count(o) == 1]
     if len(matched) != 1:
+        if not required:
+            return
         raise PatchError(f"{path}: [{label}] anchor variants matched={len(matched)}")
     old, new = matched[0]
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
@@ -354,7 +356,17 @@ def patch_tasks(source: Path):
             ),
         ],
         "AntMember sync",
+        required=False,
     )
+    # v2.1.6+: run() 末尾可能新增任务块，精确锚点未命中时结构化插到 run() 的 catch 前
+    text = p.read_text(encoding="utf-8")
+    if "MemberPointLedger.sync(false);" not in text:
+        run_at = text.index("    public void run() {")
+        catch_at = text.index("\n        }\n        catch (Throwable t) {", run_at)
+        insert = "\n            // 会员积分账本同步(移植)\n            MemberPointLedger.sync(false);"
+        text = text[:catch_at] + insert + text[catch_at:]
+        p.write_text(text, encoding="utf-8")
+        print("patch: AntMember sync via structural fallback")
     p = source / "app/src/main/java/io/github/Dragon813/sesame/model/task/antOrchard/AntOrchard.java"
     replace_once(
         p,
@@ -443,11 +455,32 @@ def patch_local_customizations(source: Path):
         print("clean: raw/start_message.txt QQ")
 
 
+def patch_package_name(source: Path, app_id: str):
+    """改 applicationId，避免与官方同名；同步改钉钉侧硬编码的模块包名常量。"""
+    old_id = "io.github.Dragon813.sesame"
+    if not app_id or app_id == old_id:
+        return
+    p = source / "app/build.gradle"
+    text = p.read_text(encoding="utf-8")
+    text = text.replace('applicationId "io.github.Dragon813.sesame"', 'applicationId "' + app_id + '"')
+    text = text.replace("applicationId 'io.github.Dragon813.sesame'", "applicationId '" + app_id + "'")
+    p.write_text(text, encoding="utf-8")
+    base = source / "app/src/main/java/io/github/Dragon813/sesame"
+    for rel in ["dingtalk/DdAccountSwitchBridge.java", "dingtalk/DdHostEntry.java", "dingtalk/DdEmotionObserver.java"]:
+        fp = base / rel
+        if fp.exists():
+            t = fp.read_text(encoding="utf-8")
+            t = t.replace('MODULE_PACKAGE = "io.github.Dragon813.sesame"', 'MODULE_PACKAGE = "' + app_id + '"')
+            fp.write_text(t, encoding="utf-8")
+    print("patch: applicationId -> " + app_id)
+
+
 def main():
     here = Path(__file__).resolve().parents[1]
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="new upstream source root")
     ap.add_argument("--panel-from", default=str(here), help="repo containing the panel (default: this repo)")
+    ap.add_argument("--app-id", default="io.github.dufq057.sesame", help="new applicationId (default: io.github.dufq057.sesame)")
     args = ap.parse_args()
     source = Path(args.source).resolve()
     panel_from = Path(args.panel_from).resolve()
@@ -460,6 +493,7 @@ def main():
     patch_tasks(source)
     patch_toast(source, panel_from)
     patch_local_customizations(source)
+    patch_package_name(source, args.app_id)
     print("DONE. Next: compile + inspect git diff for new upstream UI ids.")
 
 

@@ -195,17 +195,6 @@ public class MainActivity extends BaseActivity {
         } else {
             registerReceiver(broadcastReceiver, intentFilter);
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        builder.setTitle(R.string.tips);
-        // 启动提示（含更新日志）内容较大，放在 res/raw/start_message.txt，避免 strings.xml 超大字符串触发 STRING_TOO_LARGE
-        builder.setMessage(readRawText(R.raw.start_message));
-        builder.setPositiveButton(R.string.btn_understood, (dialog, which) -> dialog.dismiss());
-        AlertDialog alertDialog = builder.create();
-        alertDialog.show();
-        Button positiveButton = alertDialog.getButton(DialogInterface.BUTTON_POSITIVE);
-        if (positiveButton != null) {
-            positiveButton.setTextColor(ContextCompat.getColor(this, R.color.button));
-        }
         prewarmWebView();
         checkUpdate();
         refreshGithubBuildBadge();
